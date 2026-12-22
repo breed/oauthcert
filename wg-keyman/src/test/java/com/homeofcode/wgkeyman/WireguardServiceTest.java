@@ -378,9 +378,28 @@ class WireguardServiceTest {
      */
     static class TestWgKeymanConfig extends WgKeymanConfig {
         private final Map<String, Integer> users;
+        private String peersFile = System.getProperty("java.io.tmpdir") + "/wg-keyman-test-peers.conf";
+        // Use echo for testing to avoid actually running wg commands
+        private String syncCommand = "echo test-sync";
+        private int syncTimeoutSeconds = 10;
 
         TestWgKeymanConfig(Map<String, Integer> users) {
             this.users = new java.util.HashMap<>(users);
+        }
+
+        TestWgKeymanConfig withPeersFile(Path peersFile) {
+            this.peersFile = peersFile.toString();
+            return this;
+        }
+
+        TestWgKeymanConfig withSyncCommand(String syncCommand) {
+            this.syncCommand = syncCommand;
+            return this;
+        }
+
+        TestWgKeymanConfig withSyncTimeoutSeconds(int syncTimeoutSeconds) {
+            this.syncTimeoutSeconds = syncTimeoutSeconds;
+            return this;
         }
 
         @Override
@@ -420,7 +439,7 @@ class WireguardServiceTest {
 
         @Override
         public String getPeersFile() {
-            return System.getProperty("java.io.tmpdir") + "/wg-keyman-test-peers.conf";
+            return peersFile;
         }
 
         @Override
@@ -430,8 +449,12 @@ class WireguardServiceTest {
 
         @Override
         public String getSyncCommand() {
-            // Use echo for testing to avoid actually running wg commands
-            return "echo test-sync";
+            return syncCommand;
+        }
+
+        @Override
+        public int getSyncTimeoutSeconds() {
+            return syncTimeoutSeconds;
         }
     }
 }

@@ -39,6 +39,9 @@ public class WgKeymanConfig {
     @Value("${wgmgr.sync-command:}")
     private String syncCommand;
 
+    @Value("${wgmgr.sync-timeout-seconds:10}")
+    private int syncTimeoutSeconds = 10;
+
     private volatile Map<String, Integer> userHostNumbers = new HashMap<>();
     private volatile FileTime usersFileLastModified;
 
@@ -63,6 +66,12 @@ public class WgKeymanConfig {
         c.peersFile = props.getProperty("wgmgr.peers-file", "peers.conf");
         c.wgInterface = props.getProperty("wgmgr.interface", "wg0");
         c.syncCommand = props.getProperty("wgmgr.sync-command", "");
+        String syncTimeout = props.getProperty("wgmgr.sync-timeout-seconds", "10").trim();
+        try {
+            c.syncTimeoutSeconds = Integer.parseInt(syncTimeout);
+        } catch (NumberFormatException e) {
+            c.exitWithError("wgmgr.sync-timeout-seconds is not a number: '" + syncTimeout + "'.");
+        }
         c.init();
         return c;
     }
@@ -95,6 +104,10 @@ public class WgKeymanConfig {
 
         if (isBlank(serverPublicKey)) {
             exitWithError("wgmgr.server-public-key is not defined. Set the WireGuard server's public key.");
+        }
+
+        if (syncTimeoutSeconds < 1) {
+            exitWithError("wgmgr.sync-timeout-seconds must be at least 1 (got " + syncTimeoutSeconds + ").");
         }
 
         if (isBlank(usersFilePath)) {
@@ -248,6 +261,11 @@ public class WgKeymanConfig {
 
     public String getSyncCommand() {
         return syncCommand;
+    }
+
+    /** How long the sync command may run before it is killed. */
+    public int getSyncTimeoutSeconds() {
+        return syncTimeoutSeconds;
     }
 
     /**
