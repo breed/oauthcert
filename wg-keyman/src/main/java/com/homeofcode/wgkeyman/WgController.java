@@ -1,5 +1,6 @@
 package com.homeofcode.wgkeyman;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -13,6 +14,8 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 
+import jakarta.servlet.http.HttpServletResponse;
+
 import java.nio.charset.StandardCharsets;
 
 @Controller
@@ -20,9 +23,15 @@ import java.nio.charset.StandardCharsets;
 public class WgController {
 
     private final WireguardService wireguardService;
+    private final SubmitRateLimiter submitRateLimiter;
+    private final int submitRateWindowSeconds;
 
-    public WgController(WireguardService wireguardService) {
+    public WgController(WireguardService wireguardService,
+                        @Value("${wgmgr.submit-rate-limit:5}") int submitRateLimit,
+                        @Value("${wgmgr.submit-rate-window-seconds:60}") int submitRateWindowSeconds) {
         this.wireguardService = wireguardService;
+        this.submitRateWindowSeconds = Math.max(1, submitRateWindowSeconds);
+        this.submitRateLimiter = new SubmitRateLimiter(submitRateLimit, this.submitRateWindowSeconds);
     }
 
     @GetMapping("/")
@@ -42,8 +51,21 @@ public class WgController {
     @PostMapping("/submit")
     public String submitPublicKey(@AuthenticationPrincipal OAuth2User principal,
                                    @RequestParam("publicKey") String publicKey,
-                                   Model model) {
+                                   Model model,
+                                   HttpServletResponse response) {
         String email = principal.getAttribute("email");
+
+        // Every accepted change rewrites the peers file and reloads WireGuard, so cap how often one
+        // account can ask. Counted before any other check so rejected submissions count too.
+        if (!submitRateLimiter.tryAcquire(email != null ? email : principal.getName())) {
+            response.setStatus(HttpStatus.TOO_MANY_REQUESTS.value());
+            response.setHeader(HttpHeaders.RETRY_AFTER, String.valueOf(submitRateWindowSeconds));
+            model.addAttribute("error", "Too many key submissions. Please wait a minute and try again.");
+            model.addAttribute("email", email);
+            model.addAttribute("name", principal.getAttribute("name"));
+            model.addAttribute("publicKey", publicKey);
+            return "wg-upload";
+        }
 
         if (!isEmailVerified(principal)) {
             model.addAttribute("email", email);

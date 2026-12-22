@@ -78,9 +78,19 @@ sudo -u wgkeyman SPRING_CONFIG_LOCATION=/opt/wg-keyman/application.properties \
   - a comment is added to the configuration indicating
     - the user's name
     - the date it was added
-- if an existing configuration is being changed, the old configuration should be written to the configuration file with a .old extension.
-  - the entries of the old configuration should be commented out
-  - a comment will be added an entry indicating when it was added to the old configuration
+- re-submitting the key a user already has registered changes nothing: the config is returned, but
+  the peers file is not rewritten and WireGuard is not reloaded.
+- when a peer entry is replaced or removed, the superseded entry is appended to the peers file with a
+  `.old` extension.
+  - the archived entry is commented out
+  - a comment is added to the entry indicating when it was archived
+  - only the superseded entry is archived, never the rest of the peers file
+  - the archive is capped at 1 MiB: when it would grow past that it is renamed to `.old.1` (replacing
+    any earlier one) and a new archive is started
+- `POST /wg/submit` is rate limited per user (5 submissions a minute by default); further submissions
+  get `429 Too Many Requests` until the window passes.
+- the sync command is killed if it has not finished within `wgmgr.sync-timeout-seconds`; the key is
+  still registered and the user is shown a warning.
 
 # SpringBoot variables
 
@@ -92,6 +102,9 @@ sudo -u wgkeyman SPRING_CONFIG_LOCATION=/opt/wg-keyman/application.properties \
 - wgmgr.peers-file: path to WireGuard peers config file (default: peers.conf)
 - wgmgr.interface: WireGuard interface name (default: wg0)
 - wgmgr.sync-command: custom sync command (default: `sudo systemctl reload wg-quick@<interface>`)
+- wgmgr.sync-timeout-seconds: how long the sync command may run before it is killed (default: 10)
+- wgmgr.submit-rate-limit: key submissions allowed per user per window; 0 disables the limit (default: 5)
+- wgmgr.submit-rate-window-seconds: length of the rate-limit window (default: 60)
 
 # Important files
 

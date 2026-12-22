@@ -149,6 +149,42 @@ class WgControllerTest {
     }
 
     @Test
+    void testSubmitPublicKey_RateLimitedPerUser() throws Exception {
+        String email = "hammer@example.com";
+        String publicKey = "xTIBA5rboUvnH4htodjb60Y7YAf21J7YQMlNGC8HQ14=";
+        when(wireguardService.processPublicKey(email, publicKey))
+                .thenReturn(WireguardService.WireguardResult.success(email, publicKey, "[Interface]\n"));
+
+        // The default allowance is 5 submissions a minute per user.
+        for (int i = 0; i < 5; i++) {
+            mockMvc.perform(post("/wg/submit")
+                            .with(oauth2Login().oauth2User(createOAuth2User(email, "Hammer")))
+                            .with(csrf())
+                            .param("publicKey", publicKey))
+                    .andExpect(status().isOk());
+        }
+
+        mockMvc.perform(post("/wg/submit")
+                        .with(oauth2Login().oauth2User(createOAuth2User(email, "Hammer")))
+                        .with(csrf())
+                        .param("publicKey", publicKey))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().exists("Retry-After"))
+                .andExpect(view().name("wg-upload"))
+                .andExpect(model().attributeExists("error"));
+
+        // The sixth request never reached the service, and other users are unaffected.
+        org.mockito.Mockito.verify(wireguardService, org.mockito.Mockito.times(5)).processPublicKey(email, publicKey);
+        when(wireguardService.processPublicKey("other@example.com", publicKey))
+                .thenReturn(WireguardService.WireguardResult.success("other@example.com", publicKey, "[Interface]\n"));
+        mockMvc.perform(post("/wg/submit")
+                        .with(oauth2Login().oauth2User(createOAuth2User("other@example.com", "Other")))
+                        .with(csrf())
+                        .param("publicKey", publicKey))
+                .andExpect(status().isOk());
+    }
+
+    @Test
     void testDownload_RegeneratesConfigServerSide() throws Exception {
         String cn = "test@example.com";
         String publicKey = "xTIBA5rboUvnH4htodjb60Y7YAf21J7YQMlNGC8HQ14=";

@@ -3,11 +3,13 @@ package com.homeofcode.wgkeyman;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStreamReader;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -16,6 +18,7 @@ import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Manages the WireGuard peer configuration for authorized users. Users authenticate via OAuth
@@ -207,66 +210,96 @@ public class WireguardService {
     // Stores manually-added peer sections (not managed by wg-keyman)
     private final List<String> manualPeerSections = new ArrayList<>();
 
+    /** A managed peer as read from the peers file, with the verbatim section it came from. */
+    private record ManagedEntry(String cn, String publicKey, String section) {}
+
+    /** What a peers file holds, split into what wg-keyman manages and what it only preserves. */
+    private static final class ParsedPeers {
+        /** Verbatim non-managed content: an optional preamble first, then permanent [Peer] sections. */
+        final List<String> manualSections = new ArrayList<>();
+        /** Managed peers in file order. */
+        final List<ManagedEntry> managed = new ArrayList<>();
+        /** Managed sections that named no usable CN/key; a rewrite drops them. */
+        final List<String> unreadableManagedSections = new ArrayList<>();
+    }
+
     private void loadPeers() {
         Path path = getPeersPath();
         if (!Files.exists(path)) {
             return;
         }
         try {
-            List<String> lines = Files.readAllLines(path);
-            StringBuilder currentSection = new StringBuilder();
-            boolean inPeerSection = false;
-            boolean isWgKeymanManaged = false;
-            String currentCn = null;
-
-            for (String line : lines) {
-                String trimmed = line.trim();
-
-                if (trimmed.equals("[Peer]")) {
-                    // Save previous section if it was manual
-                    if (inPeerSection && !isWgKeymanManaged && currentSection.length() > 0) {
-                        manualPeerSections.add(currentSection.toString());
-                    }
-                    // Start new section
-                    currentSection = new StringBuilder();
-                    currentSection.append(line).append("\n");
-                    inPeerSection = true;
-                    isWgKeymanManaged = false;
-                    currentCn = null;
-                } else if (inPeerSection) {
-                    currentSection.append(line).append("\n");
-
-                    if (trimmed.startsWith(WG_KEYMAN_MARKER)) {
-                        isWgKeymanManaged = true;
-                    } else if (trimmed.startsWith("# ") && trimmed.contains("@") && isWgKeymanManaged) {
-                        // CN line for wg-keyman managed peer
-                        currentCn = trimmed.substring(2).trim();
-                    } else if (trimmed.startsWith("PublicKey = ") && currentCn != null) {
-                        String publicKey = trimmed.substring("PublicKey = ".length()).trim();
-                        peers.put(currentCn, publicKey);
-                        currentCn = null;
-                    }
-                } else {
-                    // Lines before any [Peer] section (header comments, etc.)
-                    if (!trimmed.isEmpty()) {
-                        // Store as part of manual content at the start
-                        if (manualPeerSections.isEmpty() || !manualPeerSections.get(0).startsWith("[Peer]")) {
-                            if (manualPeerSections.isEmpty()) {
-                                manualPeerSections.add(line + "\n");
-                            } else {
-                                manualPeerSections.set(0, manualPeerSections.get(0) + line + "\n");
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Don't forget the last section
-            if (inPeerSection && !isWgKeymanManaged && currentSection.length() > 0) {
-                manualPeerSections.add(currentSection.toString());
+            ParsedPeers parsed = parsePeers(Files.readAllLines(path));
+            manualPeerSections.addAll(parsed.manualSections);
+            for (ManagedEntry entry : parsed.managed) {
+                peers.put(entry.cn(), entry.publicKey());
             }
         } catch (IOException e) {
             System.err.println("Warning: Could not load peers from " + path + ": " + e.getMessage());
+        }
+    }
+
+    private static ParsedPeers parsePeers(List<String> lines) {
+        ParsedPeers parsed = new ParsedPeers();
+        StringBuilder currentSection = new StringBuilder();
+        boolean inPeerSection = false;
+        boolean isWgKeymanManaged = false;
+        String currentCn = null;
+        String[] sectionPeer = null; // {cn, publicKey} once this section has named both
+
+        for (String line : lines) {
+            String trimmed = line.trim();
+
+            if (trimmed.equals("[Peer]")) {
+                closeSection(parsed, inPeerSection, isWgKeymanManaged, sectionPeer, currentSection);
+                // Start new section
+                currentSection = new StringBuilder();
+                currentSection.append(line).append("\n");
+                inPeerSection = true;
+                isWgKeymanManaged = false;
+                currentCn = null;
+                sectionPeer = null;
+            } else if (inPeerSection) {
+                currentSection.append(line).append("\n");
+
+                if (trimmed.startsWith(WG_KEYMAN_MARKER)) {
+                    isWgKeymanManaged = true;
+                } else if (trimmed.startsWith("# ") && trimmed.contains("@") && isWgKeymanManaged) {
+                    // CN line for wg-keyman managed peer
+                    currentCn = trimmed.substring(2).trim();
+                } else if (trimmed.startsWith("PublicKey = ") && currentCn != null) {
+                    sectionPeer = new String[]{currentCn, trimmed.substring("PublicKey = ".length()).trim()};
+                    currentCn = null;
+                }
+            } else {
+                // Lines before any [Peer] section (header comments, etc.)
+                if (!trimmed.isEmpty()) {
+                    // Store as part of manual content at the start
+                    if (parsed.manualSections.isEmpty()) {
+                        parsed.manualSections.add(line + "\n");
+                    } else {
+                        parsed.manualSections.set(0, parsed.manualSections.get(0) + line + "\n");
+                    }
+                }
+            }
+        }
+
+        // Don't forget the last section
+        closeSection(parsed, inPeerSection, isWgKeymanManaged, sectionPeer, currentSection);
+        return parsed;
+    }
+
+    private static void closeSection(ParsedPeers parsed, boolean inPeerSection, boolean managed,
+                                     String[] sectionPeer, StringBuilder section) {
+        if (!inPeerSection || section.length() == 0) {
+            return;
+        }
+        if (!managed) {
+            parsed.manualSections.add(section.toString());
+        } else if (sectionPeer != null) {
+            parsed.managed.add(new ManagedEntry(sectionPeer[0], sectionPeer[1], section.toString()));
+        } else {
+            parsed.unreadableManagedSections.add(section.toString());
         }
     }
 
@@ -276,10 +309,20 @@ public class WireguardService {
      * @return warning message if there was a problem, null if successful
      */
     private synchronized String savePeers() {
-        Path path = getPeersPath();
+        try {
+            writePeersFile();
+        } catch (IOException e) {
+            String warning = "Could not save peers config: " + e.getMessage();
+            System.err.println("Warning: " + warning);
+            return warning;
+        }
+        return syncWireguardConfig();
+    }
 
-        // Backup old config if it exists
-        backupOldConfig(path);
+    /** Write the in-memory state to the peers file, archiving whatever that supersedes. */
+    private synchronized void writePeersFile() throws IOException {
+        Path path = getPeersPath();
+        Map<String, Integer> hostNumbers = config.getUserHostNumbers();
 
         // Build new peers config
         StringBuilder sb = new StringBuilder();
@@ -294,10 +337,11 @@ public class WireguardService {
 
         // Then write wg-keyman managed peers
         String timestamp = LocalDateTime.now().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+        Map<String, String> written = new LinkedHashMap<>();
         for (var entry : peers.entrySet()) {
             String cn = entry.getKey();
             String publicKey = entry.getValue();
-            Integer hostNumber = config.getUserHostNumbers().get(cn);
+            Integer hostNumber = hostNumbers.get(cn);
             if (hostNumber != null) {
                 String allowedIps = config.getClientAddress(hostNumber);
                 sb.append("[Peer]\n");
@@ -306,58 +350,84 @@ public class WireguardService {
                 sb.append("PublicKey = ").append(publicKey).append("\n");
                 sb.append("AllowedIPs = ").append(allowedIps).append("\n");
                 sb.append("\n");
+                written.put(cn, publicKey);
             }
         }
-        try {
-            Files.writeString(path, sb.toString());
-            System.out.println("Saved peers config to " + path);
 
-            // Sync WireGuard config
-            return syncWireguardConfig();
-        } catch (IOException e) {
-            String warning = "Could not save peers config: " + e.getMessage();
-            System.err.println("Warning: " + warning);
-            return warning;
-        }
+        // Keep a record of whatever this save takes out of the live file, before overwriting it.
+        archiveSuperseded(path, written);
+
+        Files.writeString(path, sb.toString());
+        System.out.println("Saved peers config to " + path);
+    }
+
+    /** Default cap on the {@code .old} archive before it is rotated to {@code .old.1}. */
+    static final long DEFAULT_ARCHIVE_MAX_BYTES = 1024 * 1024;
+
+    private long archiveMaxBytes = DEFAULT_ARCHIVE_MAX_BYTES;
+
+    /** Override the archive size cap (tests). */
+    void setArchiveMaxBytes(long archiveMaxBytes) {
+        this.archiveMaxBytes = archiveMaxBytes;
     }
 
     /**
-     * Backup the old peers config file by appending .old extension.
-     * The old entries are commented out with a timestamp.
+     * Append to {@code <peers-file>.old} the peer entries the pending save removes from the live
+     * file: a replaced or removed managed peer, or a removed permanent peer. Entries are commented
+     * out and stamped with the time they were archived.
+     *
+     * <p>Only what is superseded is archived, and it is appended rather than rewritten, so the cost
+     * of a save does not depend on how much history there is. Anything else in the peers file (other
+     * peers, or an {@code [Interface]} preamble with its private key) never reaches the archive.
      */
-    private void backupOldConfig(Path path) {
+    private void archiveSuperseded(Path path, Map<String, String> written) {
         if (!Files.exists(path)) {
             return;
         }
         try {
-            Path oldPath = Path.of(path.toString() + ".old");
-            String timestamp = LocalDateTime.now().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
-
-            // Read old config and comment it out
-            String oldContent = Files.readString(path);
-            StringBuilder backup = new StringBuilder();
-
-            // Add header with timestamp
-            backup.append("# Archived on ").append(timestamp).append("\n");
-
-            // Comment out each line
-            for (String line : oldContent.split("\n")) {
-                if (!line.startsWith("#")) {
-                    backup.append("# ");
+            ParsedPeers onDisk = parsePeers(Files.readAllLines(path));
+            List<String> superseded = new ArrayList<>();
+            for (String section : onDisk.manualSections) {
+                if (section.stripLeading().startsWith("[Peer]") && !manualPeerSections.contains(section)) {
+                    superseded.add(section);
                 }
-                backup.append(line).append("\n");
             }
-            backup.append("\n");
+            for (ManagedEntry entry : onDisk.managed) {
+                if (!entry.publicKey().equals(written.get(entry.cn()))) {
+                    superseded.add(entry.section());
+                }
+            }
+            superseded.addAll(onDisk.unreadableManagedSections);
+            if (superseded.isEmpty()) {
+                return;
+            }
 
-            // Append to .old file (or create if doesn't exist)
-            if (Files.exists(oldPath)) {
-                String existingBackup = Files.readString(oldPath);
-                backup.insert(0, existingBackup);
+            String timestamp = LocalDateTime.now().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+            StringBuilder archived = new StringBuilder();
+            for (String section : superseded) {
+                archived.append("# Archived on ").append(timestamp).append("\n");
+                for (String line : section.stripTrailing().split("\n")) {
+                    if (line.isBlank()) {
+                        archived.append("#\n");
+                    } else {
+                        archived.append(line.startsWith("#") ? "" : "# ").append(line).append("\n");
+                    }
+                }
+                archived.append("\n");
             }
-            Files.writeString(oldPath, backup.toString());
-            System.out.println("Backed up old config to " + oldPath);
+
+            Path archive = Path.of(path + ".old");
+            byte[] bytes = archived.toString().getBytes(StandardCharsets.UTF_8);
+            // Bound the archive: once it would outgrow the cap, the current file becomes the single
+            // previous generation (.old.1) and a fresh one is started.
+            if (Files.exists(archive) && Files.size(archive) + bytes.length > archiveMaxBytes) {
+                Files.move(archive, Path.of(archive + ".1"), StandardCopyOption.REPLACE_EXISTING);
+            }
+            Files.write(archive, bytes, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            System.out.println("Archived " + superseded.size() + " superseded peer entr"
+                    + (superseded.size() == 1 ? "y" : "ies") + " to " + archive);
         } catch (IOException e) {
-            System.err.println("Warning: Could not backup old config: " + e.getMessage());
+            System.err.println("Warning: Could not archive superseded peer entries: " + e.getMessage());
         }
     }
 
@@ -379,30 +449,39 @@ public class WireguardService {
             command = syncCommand.split("\\s+");
         }
 
+        int timeoutSeconds = config.getSyncTimeoutSeconds();
+        Path output = null;
         try {
             System.out.println("Running: " + String.join(" ", command));
+            // The command's output goes to a file rather than a pipe: reading a pipe would block for
+            // as long as the command (or anything it started) keeps it open, timeout or not.
+            output = Files.createTempFile("wg-keyman-sync", ".log");
             ProcessBuilder pb = new ProcessBuilder(command);
             pb.redirectErrorStream(true);
+            pb.redirectOutput(output.toFile());
             Process process = pb.start();
+            process.getOutputStream().close(); // nothing will ever be typed at the command
 
-            // Read output
-            StringBuilder output = new StringBuilder();
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    System.out.println("wg: " + line);
-                    output.append(line).append("\n");
-                }
+            // This runs while the service lock is held, so it must not wait forever.
+            if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+                process.descendants().forEach(ProcessHandle::destroyForcibly);
+                process.destroyForcibly();
+                process.waitFor(5, TimeUnit.SECONDS);
+                logSyncOutput(output);
+                String warning = "WireGuard sync command timed out after " + timeoutSeconds + " seconds";
+                System.err.println("Warning: " + warning);
+                return warning;
             }
 
-            int exitCode = process.waitFor();
+            String commandOutput = logSyncOutput(output);
+            int exitCode = process.exitValue();
             if (exitCode == 0) {
                 System.out.println("WireGuard config synced successfully");
                 return null;
             } else {
                 String warning = "WireGuard sync command failed (exit code " + exitCode + ")";
-                if (output.length() > 0) {
-                    warning += ": " + output.toString().trim();
+                if (!commandOutput.isEmpty()) {
+                    warning += ": " + commandOutput;
                 }
                 System.err.println("Warning: " + warning);
                 return warning;
@@ -416,7 +495,34 @@ public class WireguardService {
             String warning = "WireGuard sync command was interrupted";
             System.err.println("Warning: " + warning);
             return warning;
+        } finally {
+            if (output != null) {
+                try {
+                    Files.deleteIfExists(output);
+                } catch (IOException ignored) {
+                    // a leftover temp file is harmless
+                }
+            }
         }
+    }
+
+    /** Most of a sync command's output that is worth keeping. */
+    private static final int MAX_SYNC_OUTPUT_BYTES = 64 * 1024;
+
+    /** Echo the (bounded) output of the sync command to the log and return it trimmed. */
+    private static String logSyncOutput(Path output) {
+        String text;
+        try (InputStream in = Files.newInputStream(output)) {
+            text = new String(in.readNBytes(MAX_SYNC_OUTPUT_BYTES), StandardCharsets.UTF_8).trim();
+        } catch (IOException e) {
+            return "";
+        }
+        if (!text.isEmpty()) {
+            for (String line : text.split("\n")) {
+                System.out.println("wg: " + line);
+            }
+        }
+        return text;
     }
 
     /**
@@ -545,8 +651,27 @@ public class WireguardService {
                 return WireguardResult.error("That public key is already in use by another peer.");
             }
             wgConfig = generateWireguardConfig(email, publicKey);
-            peers.put(email, publicKey);
-            warning = savePeers();
+            if (publicKey.equals(peers.get(email))) {
+                // Already registered: hand the config back without rewriting the peers file,
+                // archiving anything, or reloading WireGuard.
+                return WireguardResult.success(email, publicKey, wgConfig);
+            }
+            String previous = peers.put(email, publicKey);
+            try {
+                writePeersFile();
+            } catch (IOException e) {
+                // Nothing was registered. Forget the key again, or re-submitting it would be taken
+                // for the no-op above and never reach the file.
+                if (previous == null) {
+                    peers.remove(email);
+                } else {
+                    peers.put(email, previous);
+                }
+                System.err.println("Warning: Could not save peers config: " + e.getMessage());
+                return WireguardResult.error(
+                        "Your key could not be saved. Please try again later or contact an administrator.");
+            }
+            warning = syncWireguardConfig();
         }
 
         if (warning != null) {
