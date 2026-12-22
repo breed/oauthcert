@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Signed Out - WireGuard Key Manager</title>
+    <link rel="stylesheet" th:href="@{/css/wg-unauthorized.css}">
+</head>
+<body>
+    <div class="container">
+        <h1 class="neutral">Signed Out</h1>
+
+        <p class="message">
+            You have been signed out of the WireGuard Key Manager.
+            You may still be signed in to your identity provider in this browser.
+        </p>
+
+        <a th:href="@{/wg/}" class="btn">Sign In Again</a>
+    </div>
+</body>
+</html>

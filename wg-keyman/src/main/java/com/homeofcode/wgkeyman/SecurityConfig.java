@@ -44,17 +44,40 @@ public class SecurityConfig {
         }
     }
 
+    /**
+     * Nothing may be loaded or run except this application's own stylesheets and scripts: no inline
+     * script or style, no third-party origins, no framing, and forms may only post back here. The
+     * templates are written to need nothing more (their CSS and JS live under /css and /js).
+     */
+    static final String CONTENT_SECURITY_POLICY = "default-src 'none'; script-src 'self'; style-src 'self';"
+            + " img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
         http
                 .authorizeHttpRequests(authorize -> authorize
                         .requestMatchers("/wg/**").authenticated()
                         .requestMatchers("/", "/error", "/favicon.ico", "/style.css").permitAll()
+                        .requestMatchers("/css/**", "/js/**", "/signed-out").permitAll()
                         .requestMatchers("/login/**", "/oauth2/**").permitAll()
                         .anyRequest().authenticated())
                 .oauth2Login(oauth2 -> oauth2
                         .defaultSuccessUrl("/wg/", true)
                 )
+                // POST /logout (CSRF-protected) ends the session. It lands on a page of our own
+                // rather than Spring's generated login page, which the policy above would not allow
+                // to style itself.
+                .logout(logout -> logout
+                        .logoutSuccessUrl("/signed-out")
+                        .invalidateHttpSession(true)
+                        .deleteCookies("JSESSIONID"))
+                .headers(headers -> headers
+                        .contentSecurityPolicy(csp -> csp.policyDirectives(CONTENT_SECURITY_POLICY))
+                        // Sent on HTTPS responses only, i.e. when the reverse proxy says the client
+                        // connection was TLS (see server.forward-headers-strategy).
+                        .httpStrictTransportSecurity(hsts -> hsts
+                                .includeSubDomains(true)
+                                .maxAgeInSeconds(31536000)))
                 .csrf(csrf -> csrf.ignoringRequestMatchers("/login/**", "/oauth2/**"));
 
         return http.build();

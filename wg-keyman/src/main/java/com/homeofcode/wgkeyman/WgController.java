@@ -8,6 +8,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.core.user.OAuth2User;
 import org.springframework.stereotype.Controller;
 import org.springframework.ui.Model;
@@ -18,6 +19,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import jakarta.servlet.http.HttpSession;
 
 import java.nio.charset.StandardCharsets;
 
@@ -146,7 +148,21 @@ public class WgController {
         }
         log.warn("Denied {} {} to email={} subject={} from {}: {}", request.getMethod(), request.getRequestURI(),
                 forLog(email), forLog(principal.getName()), request.getRemoteAddr(), reason);
+        endSession(request);
         return false;
+    }
+
+    /**
+     * A login that turned out not to be allowed in has no use for a session. Without this, anyone
+     * with an account at the identity provider would hold an authenticated session here until it
+     * timed out, and "try a different account" would silently reuse it.
+     */
+    private static void endSession(HttpServletRequest request) {
+        HttpSession session = request.getSession(false);
+        if (session != null) {
+            session.invalidate();
+        }
+        SecurityContextHolder.clearContext();
     }
 
     /**
