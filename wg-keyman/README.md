@@ -179,6 +179,10 @@ is not allowed in (see above) does not keep a session at all.
   get `429 Too Many Requests` until the window passes.
 - the sync command is killed if it has not finished within `wgmgr.sync-timeout-seconds`; the key is
   still registered and the user is shown a warning.
+- when the sync command fails, times out or cannot be started, or the peers file cannot be written,
+  the user (and the CLI's `Warning:` line) is told only that it happened. The command's output, its
+  exit code and any file paths go to the log (standard error, so `journalctl -u wg-keyman` for the
+  service), together with the user whose submission was affected.
 
 # SpringBoot variables
 

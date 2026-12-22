@@ -11,9 +11,10 @@
         <h1>WireGuard Configuration</h1>
         <span class="success-badge">Key Registered</span>
 
+        <!-- Fixed text only. What exactly failed is in the server's log; it is not for this page. -->
         <div th:if="${warning}" class="warning-error">
             <strong>Warning: Server configuration may not have been applied</strong>
-            <p th:text="${warning}"></p>
+            <p>Your key was saved, but the VPN server could not be updated with it yet.</p>
             <p>Your configuration file is ready to download, but please contact an administrator to verify that your access has been activated.</p>
         </div>
 
