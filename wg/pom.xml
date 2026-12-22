@@ -9,20 +9,24 @@
     <version>1.0-SNAPSHOT</version>
 
     <dependencies>
+        <!-- Every version below is pinned on purpose. RELEASE/LATEST make the build depend on the
+             day it runs (and pick up pre-releases); the enforcer rule further down rejects them. -->
         <dependency>
+            <!-- bcpkix-jdk15on stopped at 1.70 (2021); jdk18on is its maintained successor. -->
             <groupId>org.bouncycastle</groupId>
-            <artifactId>bcpkix-jdk15on</artifactId>
-            <version>RELEASE</version>
+            <artifactId>bcpkix-jdk18on</artifactId>
+            <version>1.87</version>
         </dependency>
         <dependency>
+            <!-- the runtime library; picocli-codegen is an annotation processor, not something to ship -->
             <groupId>info.picocli</groupId>
-            <artifactId>picocli-codegen</artifactId>
-            <version>RELEASE</version>
+            <artifactId>picocli</artifactId>
+            <version>4.7.7</version>
         </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
-            <version>RELEASE</version>
+            <version>6.1.3</version>
             <scope>test</scope>
         </dependency>
     </dependencies>
@@ -34,6 +38,25 @@
 
     <build>
         <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <version>3.6.3</version>
+                <executions>
+                    <execution>
+                        <id>pinned-versions</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <!-- no RELEASE, LATEST or version ranges, here or in what we depend on -->
+                                <banDynamicVersions/>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
@@ -58,8 +81,15 @@
                             <filters>
                                 <filter>
                                 <artifact>*:*</artifact>
+                                    <!-- The shaded jar is a different jar: no signature from a
+                                         dependency (the BouncyCastle jars are signed) applies to
+                                         it. Drop the signature files and their signature blocks
+                                         together, not just the .SF half. -->
                                     <excludes>
                                         <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                        <exclude>META-INF/*.EC</exclude>
                                     </excludes>
                                 </filter>
                             </filters>

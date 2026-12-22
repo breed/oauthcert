@@ -3,7 +3,7 @@ package com.homeofcode.wgkeyman;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
-import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.context.annotation.Import;
 import org.springframework.security.oauth2.core.user.DefaultOAuth2User;
 import org.springframework.security.oauth2.core.user.OAuth2User;
@@ -30,10 +30,10 @@ class WgControllerTest {
     @Autowired
     private MockMvc mockMvc;
 
-    @MockBean
+    @MockitoBean
     private WireguardService wireguardService;
 
-    @MockBean
+    @MockitoBean
     private WgKeymanConfig wgKeymanConfig;
 
     private OAuth2User createOAuth2User(String email, String name) {
