@@ -11,6 +11,7 @@ import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -128,7 +129,7 @@ public class WireguardService {
      * should then call {@link #save()}), {@code false} if no permanent peer had that key.
      */
     public synchronized boolean removeManualPeer(String publicKey) {
-        String target = publicKey == null ? "" : publicKey.trim();
+        String target = publicKey == null ? "" : canonicalKey(publicKey);
         for (int i = 0; i < manualPeerSections.size(); i++) {
             String section = manualPeerSections.get(i);
             if (!section.stripLeading().startsWith("[Peer]")) {
@@ -136,7 +137,7 @@ public class WireguardService {
             }
             for (String line : section.split("\n")) {
                 String t = line.trim();
-                if (t.startsWith("PublicKey") && valueAfterEquals(t).equals(target)) {
+                if (t.startsWith("PublicKey") && canonicalKey(valueAfterEquals(t)).equals(target)) {
                     manualPeerSections.remove(i);
                     return true;
                 }
@@ -156,17 +157,37 @@ public class WireguardService {
      * Public keys must be globally unique so one key can't map to two peers.
      */
     public synchronized boolean isPublicKeyInUse(String publicKey, String exceptCn) {
+        // Compare the keys themselves rather than their spelling: a hand-edited peers file may hold
+        // a key in a different (non-canonical) base64 form than the one being submitted.
+        String target = canonicalKey(publicKey);
         for (Map.Entry<String, String> e : peers.entrySet()) {
-            if (e.getValue().equals(publicKey) && !e.getKey().equals(exceptCn)) {
+            if (canonicalKey(e.getValue()).equals(target) && !e.getKey().equals(exceptCn)) {
                 return true;
             }
         }
         for (ManualPeer p : listManualPeers()) {
-            if (p.publicKey().equals(publicKey)) {
+            if (canonicalKey(p.publicKey()).equals(target)) {
                 return true;
             }
         }
         return false;
+    }
+
+    /**
+     * The canonical base64 spelling of a key: decoded and re-encoded, so that two strings naming
+     * the same bytes compare equal. Input that is not base64 at all is returned trimmed, which
+     * keeps it comparable with itself and unequal to any real key.
+     */
+    static String canonicalKey(String key) {
+        if (key == null) {
+            return "";
+        }
+        String trimmed = key.trim();
+        try {
+            return Base64.getEncoder().encodeToString(Base64.getDecoder().decode(trimmed));
+        } catch (IllegalArgumentException e) {
+            return trimmed;
+        }
     }
 
     /**
@@ -460,13 +481,30 @@ public class WireguardService {
         }
 
         // Validate base64 format and decode
+        byte[] decoded;
         try {
-            byte[] decoded = Base64.getDecoder().decode(publicKey);
-            if (decoded.length != 32) {
-                return "Invalid WireGuard public key: must decode to exactly 32 bytes";
-            }
+            decoded = Base64.getDecoder().decode(publicKey);
         } catch (IllegalArgumentException e) {
             return "Invalid WireGuard public key: not valid base64";
+        }
+        if (decoded.length != 32) {
+            return "Invalid WireGuard public key: must decode to exactly 32 bytes";
+        }
+
+        // 32 bytes need 43 base64 characters, which carry 258 bits: the last character has two bits
+        // to spare. java.util.Base64 ignores them, but wireguard-tools insists they are zero and
+        // otherwise refuses to load the whole config, taking every later peer update down with it.
+        // Only the canonical spelling may reach the peers file.
+        if (!Base64.getEncoder().encodeToString(decoded).equals(publicKey)) {
+            return "Invalid WireGuard public key: not in canonical base64 form (copy it exactly as 'wg pubkey' printed it)";
+        }
+
+        if (Arrays.equals(decoded, new byte[32])) {
+            return "Invalid WireGuard public key: the all-zero key is not a usable key";
+        }
+
+        if (canonicalKey(config.getServerPublicKey()).equals(publicKey)) {
+            return "Invalid WireGuard public key: that is the server's public key; submit your own client public key";
         }
 
         return null; // Valid

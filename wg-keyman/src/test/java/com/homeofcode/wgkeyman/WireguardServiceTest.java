@@ -290,6 +290,88 @@ class WireguardServiceTest {
         assertThrows(IllegalArgumentException.class, () -> service.addManualPeer(k, "10.0.0.41/32"));
     }
 
+    // Key canonicalisation: wireguard-tools rejects keys that java.util.Base64 happily decodes, and a
+    // single such key in peers.conf makes every later reload fail for every user.
+
+    /** Canonical key ending "...Q14=" and the same 32 bytes with the two unused trailing bits set. */
+    private static final String CANONICAL_KEY = "xTIBA5rboUvnH4htodjb60Y7YAf21J7YQMlNGC8HQ14=";
+    private static final String NON_CANONICAL_KEY = "xTIBA5rboUvnH4htodjb60Y7YAf21J7YQMlNGC8HQ15=";
+    private static final String ALL_ZERO_KEY = Base64.getEncoder().encodeToString(new byte[32]);
+
+    private static Path peersPath() {
+        return Path.of(System.getProperty("java.io.tmpdir"), "wg-keyman-test-peers.conf");
+    }
+
+    @Test
+    void testNonCanonicalKeyDecodesToTheSameBytesAsTheCanonicalOne() {
+        // Guards the fixture: the two strings differ only in bits the decoder throws away.
+        assertArrayEquals(Base64.getDecoder().decode(CANONICAL_KEY), Base64.getDecoder().decode(NON_CANONICAL_KEY));
+    }
+
+    @Test
+    void testValidateWireguardPublicKey_RejectsNonCanonicalBase64() {
+        String error = service.validateWireguardPublicKey(NON_CANONICAL_KEY);
+        assertNotNull(error, "a key wireguard-tools would refuse to load must be rejected");
+        assertTrue(error.contains("canonical"), error);
+    }
+
+    @Test
+    void testProcessPublicKey_NonCanonicalKeyIsNeverWrittenToPeersFile() throws Exception {
+        WireguardService.WireguardResult result = service.processPublicKey("test@example.com", NON_CANONICAL_KEY);
+
+        assertFalse(result.valid());
+        assertNull(service.getPeerPublicKey("test@example.com"));
+        assertFalse(Files.exists(peersPath()) && Files.readString(peersPath()).contains(NON_CANONICAL_KEY));
+    }
+
+    @Test
+    void testValidateWireguardPublicKey_RejectsAllZeroKey() {
+        String error = service.validateWireguardPublicKey(ALL_ZERO_KEY);
+        assertNotNull(error);
+        assertTrue(error.contains("all-zero"), error);
+    }
+
+    @Test
+    void testValidateWireguardPublicKey_RejectsServerPublicKey() {
+        String error = service.validateWireguardPublicKey("TestServerPublicKey123456789012345678901234=");
+        assertNotNull(error);
+        assertTrue(error.contains("server"), error);
+    }
+
+    @Test
+    void testProcessPublicKey_RejectsServerPublicKey() {
+        assertFalse(service.processPublicKey("test@example.com", "TestServerPublicKey123456789012345678901234=").valid());
+    }
+
+    @Test
+    void testAddManualPeer_RejectsServerPublicKey() {
+        assertThrows(IllegalArgumentException.class,
+                () -> service.addManualPeer("TestServerPublicKey123456789012345678901234=", "10.0.0.42/32"));
+    }
+
+    @Test
+    void testIsPublicKeyInUse_ComparesKeysNotTheirSpelling() throws Exception {
+        // A hand-maintained permanent peer spelled non-canonically is still the same key.
+        Files.writeString(peersPath(), "[Peer]\nPublicKey = " + NON_CANONICAL_KEY + "\nAllowedIPs = 10.0.0.77/32\n");
+        WireguardService reloaded = new WireguardService(
+                new TestWgKeymanConfig(Map.of("test@example.com", 5, "admin@example.com", 10)));
+
+        assertTrue(reloaded.isPublicKeyInUse(CANONICAL_KEY, null));
+        WireguardService.WireguardResult result = reloaded.processPublicKey("test@example.com", CANONICAL_KEY);
+        assertFalse(result.valid());
+        assertTrue(result.errorMessage().contains("already in use"), result.errorMessage());
+    }
+
+    @Test
+    void testRemoveManualPeer_MatchesKeysNotTheirSpelling() throws Exception {
+        Files.writeString(peersPath(), "[Peer]\nPublicKey = " + NON_CANONICAL_KEY + "\nAllowedIPs = 10.0.0.77/32\n");
+        WireguardService reloaded = new WireguardService(
+                new TestWgKeymanConfig(Map.of("test@example.com", 5, "admin@example.com", 10)));
+
+        assertTrue(reloaded.removeManualPeer(CANONICAL_KEY));
+        assertTrue(reloaded.listManualPeers().isEmpty());
+    }
+
     /**
      * Test config that supplies values directly instead of loading from files, so the service can
      * be exercised without a CA cert or users file on disk.
