@@ -1,5 +1,7 @@
 package com.homeofcode.wgkeyman;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -14,6 +16,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
 import java.nio.charset.StandardCharsets;
@@ -21,6 +24,8 @@ import java.nio.charset.StandardCharsets;
 @Controller
 @RequestMapping("/wg")
 public class WgController {
+
+    private static final Logger log = LoggerFactory.getLogger(WgController.class);
 
     private final WireguardService wireguardService;
     private final SubmitRateLimiter submitRateLimiter;
@@ -35,13 +40,12 @@ public class WgController {
     }
 
     @GetMapping("/")
-    public String index(@AuthenticationPrincipal OAuth2User principal, Model model) {
-        String email = principal.getAttribute("email");
-        String name = principal.getAttribute("name");
+    public String index(@AuthenticationPrincipal OAuth2User principal, Model model, HttpServletRequest request) {
+        String email = emailOf(principal);
         model.addAttribute("email", email);
-        model.addAttribute("name", name);
+        model.addAttribute("name", principal.getAttribute("name"));
 
-        if (!isEmailVerified(principal) || !wireguardService.isAuthorizedUser(email)) {
+        if (!isAuthorized(principal, email, request)) {
             return "wg-unauthorized";
         }
 
@@ -52,8 +56,11 @@ public class WgController {
     public String submitPublicKey(@AuthenticationPrincipal OAuth2User principal,
                                    @RequestParam("publicKey") String publicKey,
                                    Model model,
+                                   HttpServletRequest request,
                                    HttpServletResponse response) {
-        String email = principal.getAttribute("email");
+        String email = emailOf(principal);
+        model.addAttribute("email", email);
+        model.addAttribute("name", principal.getAttribute("name"));
 
         // Every accepted change rewrites the peers file and reloads WireGuard, so cap how often one
         // account can ask. Counted before any other check so rejected submissions count too.
@@ -61,15 +68,11 @@ public class WgController {
             response.setStatus(HttpStatus.TOO_MANY_REQUESTS.value());
             response.setHeader(HttpHeaders.RETRY_AFTER, String.valueOf(submitRateWindowSeconds));
             model.addAttribute("error", "Too many key submissions. Please wait a minute and try again.");
-            model.addAttribute("email", email);
-            model.addAttribute("name", principal.getAttribute("name"));
             model.addAttribute("publicKey", publicKey);
             return "wg-upload";
         }
 
-        if (!isEmailVerified(principal)) {
-            model.addAttribute("email", email);
-            model.addAttribute("name", principal.getAttribute("name"));
+        if (!isAuthorized(principal, email, request)) {
             return "wg-unauthorized";
         }
 
@@ -77,8 +80,6 @@ public class WgController {
 
         if (!result.valid()) {
             model.addAttribute("error", result.errorMessage());
-            model.addAttribute("email", email);
-            model.addAttribute("name", principal.getAttribute("name"));
             model.addAttribute("publicKey", publicKey);
             return "wg-upload";
         }
@@ -96,9 +97,10 @@ public class WgController {
      * request body is echoed back (avoids reflected-file-download and Content-Disposition injection).
      */
     @PostMapping("/download")
-    public ResponseEntity<byte[]> downloadConfig(@AuthenticationPrincipal OAuth2User principal) {
-        String email = principal.getAttribute("email");
-        if (email == null || !isEmailVerified(principal) || !wireguardService.isAuthorizedUser(email)) {
+    public ResponseEntity<byte[]> downloadConfig(@AuthenticationPrincipal OAuth2User principal,
+                                                 HttpServletRequest request) {
+        String email = emailOf(principal);
+        if (!isAuthorized(principal, email, request)) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         }
 
@@ -118,12 +120,51 @@ public class WgController {
     }
 
     /**
-     * Whether the OAuth provider asserts the user's email is verified. If the provider supplies the
-     * {@code email_verified} claim it must be true; if the claim is absent we don't block (not all
-     * providers emit it).
+     * The identity this user is authorized by: their email address in the form {@code users.lst} is
+     * matched in (see {@link WgKeymanConfig#normalizeCn}), or {@code null} if the provider gave none.
+     */
+    private static String emailOf(OAuth2User principal) {
+        Object email = principal.getAttribute("email");
+        return email instanceof String s && !s.isBlank() ? WgKeymanConfig.normalizeCn(s) : null;
+    }
+
+    /**
+     * Whether this login may use the service: the provider vouches for the email address, and the
+     * address is in the users list. Every refusal is logged, with enough to see who tried and why
+     * they were turned away.
+     */
+    private boolean isAuthorized(OAuth2User principal, String email, HttpServletRequest request) {
+        String reason;
+        if (email == null) {
+            reason = "the provider supplied no email address";
+        } else if (!isEmailVerified(principal)) {
+            reason = "the provider does not assert email_verified=true";
+        } else if (!wireguardService.isAuthorizedUser(email)) {
+            reason = "not in the users list";
+        } else {
+            return true;
+        }
+        log.warn("Denied {} {} to email={} subject={} from {}: {}", request.getMethod(), request.getRequestURI(),
+                forLog(email), forLog(principal.getName()), request.getRemoteAddr(), reason);
+        return false;
+    }
+
+    /**
+     * Whether the OAuth provider asserts the user's email is verified. Fails closed: the claim must
+     * be present and be the boolean {@code true}. A provider that says nothing about verification
+     * (or says it in some other form) is not vouching for the address, and the address is all that
+     * authorization rests on.
      */
     private boolean isEmailVerified(OAuth2User principal) {
-        Object verified = principal.getAttribute("email_verified");
-        return verified == null || Boolean.parseBoolean(String.valueOf(verified));
+        return Boolean.TRUE.equals(principal.getAttribute("email_verified"));
+    }
+
+    /** A value from the identity provider made safe to put on one log line. */
+    private static String forLog(String value) {
+        if (value == null) {
+            return "(none)";
+        }
+        String cleaned = value.replaceAll("[\\p{Cntrl}\\s]+", "_");
+        return cleaned.length() > 200 ? cleaned.substring(0, 200) + "..." : cleaned;
     }
 }

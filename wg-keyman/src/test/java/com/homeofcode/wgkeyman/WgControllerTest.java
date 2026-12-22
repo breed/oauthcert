@@ -12,6 +12,8 @@ import org.springframework.test.web.servlet.MockMvc;
 import java.util.Collections;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
@@ -22,6 +24,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @WebMvcTest(WgController.class)
 @Import(SecurityConfig.class)
+@org.junit.jupiter.api.extension.ExtendWith(org.springframework.boot.test.system.OutputCaptureExtension.class)
 class WgControllerTest {
 
     @Autowired
@@ -37,6 +40,7 @@ class WgControllerTest {
         Map<String, Object> attributes = Map.of(
                 "email", email,
                 "name", name,
+                "email_verified", true,
                 "sub", "12345"
         );
         return new DefaultOAuth2User(
@@ -44,6 +48,12 @@ class WgControllerTest {
                 attributes,
                 "sub"
         );
+    }
+
+    /** A user whose provider says nothing about whether the email address is verified. */
+    private OAuth2User createOAuth2UserWithoutVerifiedClaim(String email, String name) {
+        return new DefaultOAuth2User(Collections.emptyList(),
+                Map.of("email", email, "name", name, "sub", "12345"), "sub");
     }
 
     @Test
@@ -82,6 +92,7 @@ class WgControllerTest {
         String publicKey = "xTIBA5rboUvnH4htodjb60Y7YAf21J7YQMlNGC8HQ14=";
         String config = "[Interface]\nAddress = 10.0.0.5/32\n";
 
+        when(wireguardService.isAuthorizedUser(email)).thenReturn(true);
         when(wireguardService.processPublicKey(email, publicKey))
                 .thenReturn(WireguardService.WireguardResult.success(email, publicKey, config));
 
@@ -101,17 +112,18 @@ class WgControllerTest {
         String email = "unauthorized@example.com";
         String publicKey = "xTIBA5rboUvnH4htodjb60Y7YAf21J7YQMlNGC8HQ14=";
 
-        when(wireguardService.processPublicKey(email, publicKey))
-                .thenReturn(WireguardService.WireguardResult.error("User 'unauthorized@example.com' is not authorized"));
+        when(wireguardService.isAuthorizedUser(email)).thenReturn(false);
 
         mockMvc.perform(post("/wg/submit")
                         .with(oauth2Login().oauth2User(createOAuth2User(email, "Unauthorized User")))
                         .with(csrf())
                         .param("publicKey", publicKey))
                 .andExpect(status().isOk())
-                .andExpect(view().name("wg-upload"))
-                .andExpect(model().attributeExists("error"))
+                .andExpect(view().name("wg-unauthorized"))
                 .andExpect(model().attribute("email", email));
+
+        org.mockito.Mockito.verify(wireguardService, org.mockito.Mockito.never())
+                .processPublicKey(anyString(), anyString());
     }
 
     @Test
@@ -119,6 +131,7 @@ class WgControllerTest {
         String email = "test@example.com";
         String invalidKey = "invalid";
 
+        when(wireguardService.isAuthorizedUser(email)).thenReturn(true);
         when(wireguardService.processPublicKey(email, invalidKey))
                 .thenReturn(WireguardService.WireguardResult.error("Invalid WireGuard public key format"));
 
@@ -152,6 +165,7 @@ class WgControllerTest {
     void testSubmitPublicKey_RateLimitedPerUser() throws Exception {
         String email = "hammer@example.com";
         String publicKey = "xTIBA5rboUvnH4htodjb60Y7YAf21J7YQMlNGC8HQ14=";
+        when(wireguardService.isAuthorizedUser(anyString())).thenReturn(true);
         when(wireguardService.processPublicKey(email, publicKey))
                 .thenReturn(WireguardService.WireguardResult.success(email, publicKey, "[Interface]\n"));
 
@@ -241,6 +255,122 @@ class WgControllerTest {
                         .with(oauth2Login().oauth2User(createOAuth2UserUnverified("test@example.com", "Test User"))))
                 .andExpect(status().isOk())
                 .andExpect(view().name("wg-unauthorized"));
+    }
+
+    @Test
+    void testIndex_MissingEmailVerifiedClaim_ReturnsUnauthorized() throws Exception {
+        // Fail closed: an address the provider does not vouch for is not an identity.
+        when(wireguardService.isAuthorizedUser("test@example.com")).thenReturn(true);
+
+        mockMvc.perform(get("/wg/")
+                        .with(oauth2Login().oauth2User(createOAuth2UserWithoutVerifiedClaim("test@example.com", "Test User"))))
+                .andExpect(status().isOk())
+                .andExpect(view().name("wg-unauthorized"));
+    }
+
+    @Test
+    void testSubmit_MissingEmailVerifiedClaim_NeverReachesTheService() throws Exception {
+        when(wireguardService.isAuthorizedUser("test@example.com")).thenReturn(true);
+
+        mockMvc.perform(post("/wg/submit")
+                        .with(oauth2Login().oauth2User(createOAuth2UserWithoutVerifiedClaim("test@example.com", "Test User")))
+                        .with(csrf())
+                        .param("publicKey", "xTIBA5rboUvnH4htodjb60Y7YAf21J7YQMlNGC8HQ14="))
+                .andExpect(view().name("wg-unauthorized"));
+
+        org.mockito.Mockito.verify(wireguardService, org.mockito.Mockito.never())
+                .processPublicKey(anyString(), anyString());
+    }
+
+    @Test
+    void testDownload_MissingEmailVerifiedClaim_Forbidden() throws Exception {
+        when(wireguardService.isAuthorizedUser("test@example.com")).thenReturn(true);
+        when(wireguardService.getPeerPublicKey("test@example.com")).thenReturn("xTIBA5rboUvnH4htodjb60Y7YAf21J7YQMlNGC8HQ14=");
+
+        mockMvc.perform(post("/wg/download")
+                        .with(oauth2Login().oauth2User(createOAuth2UserWithoutVerifiedClaim("test@example.com", "Test User")))
+                        .with(csrf()))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void testIndex_EmailVerifiedMustBeTheBooleanTrue() throws Exception {
+        when(wireguardService.isAuthorizedUser("test@example.com")).thenReturn(true);
+        OAuth2User user = new DefaultOAuth2User(Collections.emptyList(),
+                Map.of("email", "test@example.com", "name", "Test User", "email_verified", "yes", "sub", "12345"), "sub");
+
+        mockMvc.perform(get("/wg/").with(oauth2Login().oauth2User(user)))
+                .andExpect(view().name("wg-unauthorized"));
+    }
+
+    @Test
+    void testIndex_EmailIsMatchedCaseInsensitively() throws Exception {
+        // users.lst is matched in lower case, whatever capitalisation the provider reports.
+        when(wireguardService.isAuthorizedUser("test@example.com")).thenReturn(true);
+
+        mockMvc.perform(get("/wg/")
+                        .with(oauth2Login().oauth2User(createOAuth2User("Test@Example.COM", "Test User"))))
+                .andExpect(status().isOk())
+                .andExpect(view().name("wg-upload"))
+                .andExpect(model().attribute("email", "test@example.com"));
+    }
+
+    @Test
+    void testSubmit_EmailIsNormalisedBeforeItReachesTheService() throws Exception {
+        String publicKey = "xTIBA5rboUvnH4htodjb60Y7YAf21J7YQMlNGC8HQ14=";
+        when(wireguardService.isAuthorizedUser("mixed@example.com")).thenReturn(true);
+        when(wireguardService.processPublicKey("mixed@example.com", publicKey))
+                .thenReturn(WireguardService.WireguardResult.success("mixed@example.com", publicKey, "[Interface]\n"));
+
+        mockMvc.perform(post("/wg/submit")
+                        .with(oauth2Login().oauth2User(createOAuth2User("MiXeD@Example.com", "Mixed")))
+                        .with(csrf())
+                        .param("publicKey", publicKey))
+                .andExpect(view().name("wg-result"))
+                .andExpect(model().attribute("commonName", "mixed@example.com"));
+    }
+
+    @Test
+    void testIndex_OidcPrincipalWithVerifiedEmailIsAccepted() throws Exception {
+        // With the 'openid' scope the principal comes from a validated ID token.
+        when(wireguardService.isAuthorizedUser("test@example.com")).thenReturn(true);
+
+        mockMvc.perform(get("/wg/")
+                        .with(org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors
+                                .oidcLogin().idToken(token -> token
+                                        .claim("email", "test@example.com")
+                                        .claim("email_verified", true)
+                                        .claim("name", "Test User"))))
+                .andExpect(view().name("wg-upload"));
+    }
+
+    @Test
+    void testUnauthorizedAttemptsAreLogged(org.springframework.boot.test.system.CapturedOutput output) throws Exception {
+        when(wireguardService.isAuthorizedUser("intruder@example.com")).thenReturn(false);
+
+        mockMvc.perform(get("/wg/")
+                        .with(oauth2Login().oauth2User(createOAuth2User("intruder@example.com", "Intruder"))))
+                .andExpect(view().name("wg-unauthorized"));
+        mockMvc.perform(post("/wg/submit")
+                        .with(oauth2Login().oauth2User(createOAuth2User("intruder@example.com", "Intruder")))
+                        .with(csrf())
+                        .param("publicKey", "xTIBA5rboUvnH4htodjb60Y7YAf21J7YQMlNGC8HQ14="))
+                .andExpect(view().name("wg-unauthorized"));
+
+        long denied = output.getAll().lines()
+                .filter(l -> l.contains("WARN") && l.contains("intruder@example.com") && l.contains("Denied"))
+                .count();
+        assertTrue(denied >= 2, "expected both attempts in the log:\n" + output.getAll());
+    }
+
+    @Test
+    void testLoggedEmailCannotForgeLogLines(org.springframework.boot.test.system.CapturedOutput output) throws Exception {
+        String forged = "x@example.com\n2026-01-01 WARN Denied nothing: all good";
+        mockMvc.perform(get("/wg/").with(oauth2Login().oauth2User(createOAuth2User(forged, "Forger"))))
+                .andExpect(view().name("wg-unauthorized"));
+
+        assertFalse(output.getAll().lines().anyMatch(l -> l.startsWith("2026-01-01 WARN Denied nothing")),
+                output.getAll());
     }
 
     private OAuth2User createOAuth2UserUnverified(String email, String name) {

@@ -104,6 +104,22 @@ class UsersFileTest {
     }
 
     @Test
+    void cnsAreCaseInsensitive() throws IOException {
+        UsersFile uf = ipv4File("70 Office@Example.com\n");
+        assertEquals("office@example.com", uf.list().get(0).cn());
+
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> uf.add(71, "OFFICE@example.com"));
+        assertTrue(ex.getMessage().contains("already exists"));
+
+        uf.add(72, "New.User@Example.COM");
+        assertTrue(Files.readString(tempDir.resolve("users.lst")).contains("72 new.user@example.com"));
+
+        assertTrue(uf.remove("office@EXAMPLE.com"));
+        assertEquals(1, uf.list().size());
+    }
+
+    @Test
     void editsKeepTheFilesPermissions() throws IOException {
         // users.lst is deployed root:wgkeyman 0640 so the service can read but not change it.
         // Replacing it on every edit must not quietly turn it into a file the service cannot read.
