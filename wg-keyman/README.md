@@ -68,6 +68,10 @@ sudo -u wgkeyman SPRING_CONFIG_LOCATION=/opt/wg-keyman/application.properties \
 - public keys are globally unique: a key already registered to another user or to a permanent peer
   is rejected (a user may re-submit their own current key). This applies to both the `/wg` submission
   and the `permpeers add` command.
+- public keys are validated before they reach the peers file: a key must be the canonical base64
+  spelling of 32 bytes (exactly what `wg pubkey` prints), must not be all zeroes, and must not be the
+  server's own `wgmgr.server-public-key`. `wireguard-tools` refuses to load a config containing a
+  non-canonical key, so one such key would otherwise block every later peer update.
 - when a new public key is supplied for a user the wireguard configuration is updated
   - the user's IP address is constructed from the VPN network address and the users HOST_NUMBER
   - the user's IP address and public key is added to the wireguard configuration
