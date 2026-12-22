@@ -16,11 +16,17 @@ RestartSec=10
 Environment=SPRING_CONFIG_LOCATION=/opt/wg-keyman/application.properties
 
 # Security hardening
+# The service runs nothing as root: it only writes the peers file, and the root-owned
+# wg-keyman-sync@.path unit applies it to WireGuard. So no sudo, and NoNewPrivileges stays on.
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/opt/wg-keyman
+# Files the service creates are private to it.
+UMask=0077
+# The only place the service can write. The jar, application.properties (OAuth client secret,
+# sync command) and users.lst live one level up, owned by root and read-only to the service.
+ReadWritePaths=/opt/wg-keyman/data
 
 # Logging
 StandardOutput=journal

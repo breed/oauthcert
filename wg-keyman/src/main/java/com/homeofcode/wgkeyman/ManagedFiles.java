@@ -11,6 +11,8 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFileAttributes;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
@@ -28,6 +30,13 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class ManagedFiles {
 
     private ManagedFiles() {}
+
+    /**
+     * Mode {@code 0600}, for files only their owner may read: the peers file and its archive (which
+     * name every user and their address), and generated client configs (which receive a private key).
+     * Set explicitly rather than left to the umask of whoever happens to start the process.
+     */
+    public static final Set<PosixFilePermission> OWNER_ONLY = PosixFilePermissions.fromString("rw-------");
 
     /** A block of code to run under a lock; may throw a checked exception of the caller's choosing. */
     @FunctionalInterface
@@ -97,6 +106,15 @@ public final class ManagedFiles {
      * warning is logged once.
      */
     public static void writeAtomically(Path target, String content) throws IOException {
+        writeAtomically(target, content, null);
+    }
+
+    /**
+     * As {@link #writeAtomically(Path, String)}, but the file ends up with {@code mode} (for example
+     * {@link #OWNER_ONLY}) instead of the mode of the file it replaces.
+     */
+    public static void writeAtomically(Path target, String content, Set<PosixFilePermission> mode)
+            throws IOException {
         boolean existed = Files.exists(target);
         Path file = existed ? target.toRealPath() : target.toAbsolutePath().normalize();
         Path dir = file.getParent();
@@ -107,6 +125,9 @@ public final class ManagedFiles {
         } catch (AccessDeniedException e) {
             warnOnce("Warning: cannot create files in " + dir + "; writing " + file + " in place, which is"
                     + " not atomic. Keep the file in a directory its writers can create files in.");
+            if (mode != null && existed) {
+                restrict(file, mode); // before the content goes in
+            }
             Files.writeString(file, content);
             return;
         }
@@ -120,6 +141,9 @@ public final class ManagedFiles {
             } else {
                 adoptDirectoryOwner(tmp);
             }
+            if (mode != null) {
+                restrict(tmp, mode);
+            }
             Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException | RuntimeException e) {
             try {
@@ -128,6 +152,52 @@ public final class ManagedFiles {
                 // the original failure is the one worth reporting
             }
             throw e;
+        }
+    }
+
+    /**
+     * Append to a file that only its owner may read, creating it with mode {@code 0600} if needed
+     * and tightening it if it already exists with a wider mode.
+     */
+    public static void appendOwnerOnly(Path file, byte[] bytes) throws IOException {
+        createOwnerOnly(file);
+        Files.write(file, bytes, StandardOpenOption.APPEND);
+    }
+
+    /** Write {@code content} to a file that only its owner may read, replacing what is there. */
+    public static void writeOwnerOnly(Path file, String content) throws IOException {
+        createOwnerOnly(file);
+        Files.writeString(file, content, StandardOpenOption.TRUNCATE_EXISTING);
+    }
+
+    /** Make sure {@code file} exists and is {@code 0600} before anything is written to it. */
+    private static void createOwnerOnly(Path file) throws IOException {
+        if (Files.exists(file)) {
+            restrict(file, OWNER_ONLY);
+            return;
+        }
+        if (Files.getFileAttributeView(file.toAbsolutePath().getParent(), PosixFileAttributeView.class) != null) {
+            // Created with the mode already in place, not created wide open and narrowed afterwards.
+            Files.createFile(file, PosixFilePermissions.asFileAttribute(OWNER_ONLY));
+        } else {
+            Files.createFile(file);
+        }
+        adoptDirectoryOwner(file);
+    }
+
+    /** Set a file's mode, if the filesystem has modes and this user may change them. */
+    private static void restrict(Path file, Set<PosixFilePermission> mode) {
+        PosixFileAttributeView view = Files.getFileAttributeView(file, PosixFileAttributeView.class);
+        if (view == null) {
+            return;
+        }
+        try {
+            if (!view.readAttributes().permissions().equals(mode)) {
+                view.setPermissions(mode);
+            }
+        } catch (IOException e) {
+            warnOnce("Warning: could not set the permissions of " + file + " to "
+                    + PosixFilePermissions.toString(mode) + ": " + e.getMessage());
         }
     }
 

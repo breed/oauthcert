@@ -1,0 +1,17 @@
+# /etc/systemd/system/wg-keyman-sync@.path
+#
+# Watches wg-keyman's peers file and runs wg-keyman-sync@<interface>.service when it changes.
+# Enable one instance per WireGuard interface: systemctl enable --now wg-keyman-sync@wg0.path
+#
+# wg-keyman replaces the file atomically (rename), which PathChanged notices; the lock file and
+# archive next to it do not trigger a sync.
+
+[Unit]
+Description=Watch wg-keyman peers for WireGuard interface %i
+
+[Path]
+PathChanged=/opt/wg-keyman/data/peers.conf
+Unit=wg-keyman-sync@%i.service
+
+[Install]
+WantedBy=multi-user.target

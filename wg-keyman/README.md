@@ -67,13 +67,17 @@ The directory holding the peers file must allow the service user and whoever run
 files in it (the lock file and the temporary file for the atomic replace). If it does not, a warning
 is logged and the file is written in place without cross-process locking.
 
-When run on the deployed server, invoke the CLI as the service user so it reads the deployment
-config and can write the managed files:
+When run on the deployed server, invoke the CLI as root, pointing it at the deployment config:
 
 ```bash
-sudo -u wgkeyman SPRING_CONFIG_LOCATION=/opt/wg-keyman/application.properties \
+sudo SPRING_CONFIG_LOCATION=/opt/wg-keyman/application.properties \
     java -jar /opt/wg-keyman/wg-keyman.jar user list
 ```
+
+`users.lst` is owned by root (the service can read it but not change it), so the `user` commands
+need root. Files the CLI creates next to the peers file are handed to the owner of that directory,
+so running as root does not leave the service with files it cannot use. `generate -o <file>` writes
+the config with mode `0600`.
 
 # HTTP endpoints
 
@@ -121,7 +125,10 @@ sudo -u wgkeyman SPRING_CONFIG_LOCATION=/opt/wg-keyman/application.properties \
   means nobody is authorized)
 - wgmgr.peers-file: path to WireGuard peers config file (default: peers.conf)
 - wgmgr.interface: WireGuard interface name (default: wg0)
-- wgmgr.sync-command: custom sync command (default: `sudo systemctl reload wg-quick@<interface>`)
+- wgmgr.sync-command: what to run after the peers file changes. `none` runs nothing and leaves it
+  to the `wg-keyman-sync@.path` unit (recommended, see below). Any other value is run as a command.
+  If unset, the legacy default `sudo -n systemctl reload wg-quick@<interface>` is used, with a
+  warning: it needs sudo, which does not work under `NoNewPrivileges=true`.
 - wgmgr.sync-timeout-seconds: how long the sync command may run before it is killed (default: 10)
 - wgmgr.submit-rate-limit: key submissions allowed per user per window; 0 disables the limit (default: 5)
 - wgmgr.submit-rate-window-seconds: length of the rate-limit window (default: 60)
@@ -139,6 +146,38 @@ sudo -u wgkeyman SPRING_CONFIG_LOCATION=/opt/wg-keyman/application.properties \
 
 # Running as a systemd service
 
+## Privilege model
+
+The web service is exposed to the internet, so it is given as little as possible:
+
+- it runs as the unprivileged user `wgkeyman`, with no sudo rule and `NoNewPrivileges=true`
+- the only thing it can write is `/opt/wg-keyman/data`, which holds the peers file. Its jar, its
+  `application.properties` (OAuth client secret, sync command) and `users.lst` belong to root and
+  are read-only to it
+- it never sees `/etc/wireguard/wg0.conf`. The peers file is a **separate file holding only
+  `[Peer]` sections**. Do not point `wgmgr.peers-file` at a wg-quick config: that would let the
+  service read the server's private key and edit the `PostUp`/`PreDown` commands wg-quick runs as
+  root. (wg-keyman logs a warning if it finds an `[Interface]` section in the peers file.)
+- applying the peers file to WireGuard is done by root, in `wg-keyman-sync`, started by a systemd
+  path unit when the file changes. The script trusts nothing in the file: it refuses anything but
+  `[Peer]` sections with `PublicKey`, `AllowedIPs`, `PresharedKey`, `Endpoint` and
+  `PersistentKeepalive`, rebuilds the peers from the values that passed, appends them to the output
+  of `wg-quick strip wg0`, and applies the result with `wg syncconf`
+
+What the service can still do is its job: decide which public keys are peers and which address each
+one gets.
+
+| Path | Owner | Mode | |
+|------|-------|------|---|
+| `/opt/wg-keyman/` | `root:wgkeyman` | `0750` | |
+| `/opt/wg-keyman/wg-keyman.jar` | `root:wgkeyman` | `0640` | |
+| `/opt/wg-keyman/application.properties` | `root:wgkeyman` | `0640` | holds the OAuth client secret |
+| `/opt/wg-keyman/users.lst` | `root:wgkeyman` | `0640` | |
+| `/opt/wg-keyman/data/` | `wgkeyman:wgkeyman` | `0700` | the service's only writable path |
+| `/opt/wg-keyman/data/peers.conf` (`.old`, `.lock`) | `wgkeyman:wgkeyman` | `0600` | created by the service |
+| `/etc/wireguard/wg0.conf` | `root:root` | `0600` | `[Interface]` and any peers root manages itself |
+| `/usr/local/sbin/wg-keyman-sync` | `root:root` | `0755` | |
+
 ## Build the jar
 
 ```bash
@@ -154,54 +193,58 @@ sudo useradd -r -s /bin/false wgkeyman
 ## Install files
 
 ```bash
-sudo mkdir -p /opt/wg-keyman
-sudo cp wg-keyman-*.jar /opt/wg-keyman/wg-keyman.jar
-sudo cp application.properties /opt/wg-keyman/
-sudo cp users.lst /opt/wg-keyman/
-sudo chown -R wgkeyman:wgkeyman /opt/wg-keyman
+sudo install -d -o root -g wgkeyman -m 0750 /opt/wg-keyman
+sudo install -d -o wgkeyman -g wgkeyman -m 0700 /opt/wg-keyman/data
+sudo install -o root -g wgkeyman -m 0640 wg-keyman-*.jar /opt/wg-keyman/wg-keyman.jar
+sudo install -o root -g wgkeyman -m 0640 application.properties users.lst /opt/wg-keyman/
 ```
 
-Edit `/opt/wg-keyman/application.properties` with your configuration.
+Edit `/opt/wg-keyman/application.properties` with your configuration. For this layout it needs:
 
-## Configure sudo for WireGuard sync
+```properties
+wgmgr.users-file=/opt/wg-keyman/users.lst
+wgmgr.peers-file=/opt/wg-keyman/data/peers.conf
+wgmgr.sync-command=none
+```
 
-The wg-keyman service uses systemd to reload the WireGuard configuration when peers change:
+## Install the WireGuard sync
 
 ```bash
-sudo systemctl reload wg-quick@wg0
+sudo install -o root -g root -m 0755 wg-keyman-sync /usr/local/sbin/wg-keyman-sync
+sudo install -o root -g root -m 0644 wg-keyman-sync@.service wg-keyman-sync@.path /etc/systemd/system/
+sudo install -d /etc/systemd/system/wg-quick@wg0.service.d
+sudo install -o root -g root -m 0644 wg-quick-wg-keyman.conf /etc/systemd/system/wg-quick@wg0.service.d/wg-keyman.conf
+sudo systemctl daemon-reload
+sudo systemctl enable --now wg-keyman-sync@wg0.path
 ```
 
-Create a sudoers file to allow this without a password:
+- `wg-keyman-sync@wg0.path` runs the sync whenever `/opt/wg-keyman/data/peers.conf` changes
+- the `wg-quick@wg0` drop-in runs it when the interface is started, and replaces the stock reload
+  (which would drop every peer that is not in `wg0.conf`)
+
+For an interface other than `wg0`, use its name as the instance (`wg-keyman-sync@wg1.path`, and
+`wg-quick@wg1.service.d`). If the peers file lives elsewhere, change the path in the three unit
+files.
+
+To check a peers file without touching WireGuard (needs no privileges):
 
 ```bash
-sudo visudo -f /etc/sudoers.d/wgkeyman
+wg-keyman-sync --check wg0 /opt/wg-keyman/data/peers.conf
 ```
 
-Add the following line (adjust interface name as needed):
-
-```
-wgkeyman ALL=(ALL) NOPASSWD: /usr/bin/systemctl reload wg-quick@wg0
-```
-
-To verify the configuration:
+To apply it by hand:
 
 ```bash
-# Test the sudoers rule
-sudo -u wgkeyman sudo -n systemctl reload wg-quick@wg0
+sudo systemctl start wg-keyman-sync@wg0.service
+journalctl -t wg-keyman-sync
 ```
-
-This should run without prompting for a password (assuming the WireGuard interface exists).
-
-**Security notes:**
-- The sudoers rule only allows reloading the specific WireGuard interface
-- The wgkeyman user cannot run any other commands as root
-- If you change `wgmgr.interface` in application.properties, update the sudoers rule to match
 
 ## Install and start the service
 
 ```bash
-sudo cp wg-keyman.service /opt/wg-key-man
-sudo systemctl enable --now /opt/wg-keyman/wg-keyman
+sudo install -o root -g root -m 0644 wg-keyman.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now wg-keyman
 ```
 
 ## Check status and logs
@@ -210,3 +253,21 @@ sudo systemctl enable --now /opt/wg-keyman/wg-keyman
 sudo systemctl status wg-keyman
 sudo journalctl -u wg-keyman -f
 ```
+
+## Moving an existing installation to this layout
+
+If `wgmgr.peers-file` currently points at `/etc/wireguard/wg0.conf` (or the service reloads
+WireGuard through a sudoers rule):
+
+1. `sudo systemctl stop wg-keyman`
+2. move the `[Peer]` sections wg-keyman should manage out of `wg0.conf` into
+   `/opt/wg-keyman/data/peers.conf` (owner `wgkeyman`, mode `0600`), keeping their comment lines.
+   `[Interface]`, and any peer you would rather only root can change, stay in `wg0.conf`
+3. `sudo chown root:root /etc/wireguard/wg0.conf && sudo chmod 600 /etc/wireguard/wg0.conf`
+4. fix the ownership and modes under `/opt/wg-keyman` as in the table above, and move an existing
+   `peers.conf.old` into `data/` too. If it was written by an older version it may contain a
+   commented-out copy of the server's private key: check it, and delete it if so
+5. set `wgmgr.peers-file` and `wgmgr.sync-command=none`, and install the sync units as above
+6. `sudo rm /etc/sudoers.d/wgkeyman`
+7. `sudo systemctl daemon-reload && sudo systemctl reload wg-quick@wg0 && sudo systemctl start wg-keyman`
+8. `sudo wg show wg0 peers` should list the peers from both files

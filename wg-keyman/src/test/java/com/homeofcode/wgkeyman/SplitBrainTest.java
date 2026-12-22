@@ -150,17 +150,6 @@ class SplitBrainTest {
     }
 
     @Test
-    void replacingThePeersFileKeepsItsPermissions() throws Exception {
-        assertTrue(server.processPublicKey("test@example.com", key(1)).valid());
-        var mode = java.nio.file.attribute.PosixFilePermissions.fromString("rw-r-----");
-        Files.setPosixFilePermissions(peers, mode);
-
-        assertTrue(server.processPublicKey("admin@example.com", key(2)).valid());
-
-        assertEquals(mode, Files.getPosixFilePermissions(peers));
-    }
-
-    @Test
     void peersFileBehindASymlinkIsReplacedWithoutBreakingTheLink() throws Exception {
         Path realDir = Files.createDirectory(dir.resolve("real"));
         Path real = realDir.resolve("peers.conf");
