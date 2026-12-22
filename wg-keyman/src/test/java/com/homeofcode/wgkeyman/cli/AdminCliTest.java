@@ -21,7 +21,14 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class AdminCliTest {
 
-    private static final String VALID_WG_KEY = Base64.getEncoder().encodeToString(new byte[32]); // 44 chars, ends '='
+    private static final String SERVER_KEY = "TestServerPublicKey123456789012345678901234=";
+    private static final String VALID_WG_KEY = Base64.getEncoder().encodeToString(filled((byte) 7)); // 44 chars, ends '='
+
+    private static byte[] filled(byte value) {
+        byte[] bytes = new byte[32];
+        java.util.Arrays.fill(bytes, value);
+        return bytes;
+    }
 
     @TempDir
     Path tempDir;
@@ -40,7 +47,7 @@ class AdminCliTest {
                 "wgmgr.server=10.0.0.1",
                 "wgmgr.network=10.0.0.0/24",
                 "wgmgr.server-endpoint=vpn.example.com:51820",
-                "wgmgr.server-public-key=" + VALID_WG_KEY,
+                "wgmgr.server-public-key=" + SERVER_KEY,
                 "wgmgr.users-file=" + tempDir.resolve("users.lst"),
                 "wgmgr.peers-file=" + tempDir.resolve("peers.conf"),
                 "wgmgr.sync-command=echo synced",
@@ -240,5 +247,54 @@ class AdminCliTest {
         assertTrue(out.contains("user"), out);
         assertTrue(out.contains("peer"), out);
         assertTrue(out.contains("generate"), out);
+    }
+
+    private String usersFile() throws Exception {
+        return Files.readString(tempDir.resolve("users.lst"));
+    }
+
+    @Test
+    void userAddRefusesTheServersOwnAddress() throws Exception {
+        String before = usersFile();
+        // wgmgr.server is 10.0.0.1: host number 1 would give a user the server's address.
+        assertEquals(1, AdminCli.run(new String[]{"user", "add", "1", "new@example.com"}));
+        assertEquals(before, usersFile());
+    }
+
+    @Test
+    void userAddRefusesAHostNumberOutsideTheNetwork() throws Exception {
+        String before = usersFile();
+        assertEquals(1, AdminCli.run(new String[]{"user", "add", "300", "new@example.com"}));
+        assertEquals(1, AdminCli.run(new String[]{"user", "add", "0", "new@example.com"}));
+        assertEquals(before, usersFile());
+    }
+
+    @Test
+    void userAddRefusesANameWithWhitespace() throws Exception {
+        String before = usersFile();
+        assertEquals(1, AdminCli.run(new String[]{"user", "add", "30", "new@example.com\n31 intruder@example.com"}));
+        assertEquals(1, AdminCli.run(new String[]{"user", "add", "30", "two words@example.com"}));
+        assertEquals(before, usersFile());
+    }
+
+    @Test
+    void brokenConfigurationIsAnErrorMessageAndExitCode() throws Exception {
+        Path props = tempDir.resolve("application.properties");
+        Files.writeString(props, Files.readString(props) + "wgmgr.interface=wg0; reboot\n");
+
+        PrintStream originalErr = System.err;
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        System.setErr(new PrintStream(err, true, StandardCharsets.UTF_8));
+        int exit;
+        try {
+            // Used to end the whole JVM from inside the configuration class.
+            exit = AdminCli.run(new String[]{"user", "list"});
+        } finally {
+            System.setErr(originalErr);
+        }
+        String message = err.toString(StandardCharsets.UTF_8);
+        assertEquals(1, exit, message);
+        assertTrue(message.contains("wgmgr.interface"), message);
+        assertFalse(message.contains("\tat "), "stack trace instead of a message: " + message);
     }
 }

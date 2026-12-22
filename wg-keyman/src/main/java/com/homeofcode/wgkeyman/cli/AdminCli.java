@@ -1,5 +1,6 @@
 package com.homeofcode.wgkeyman.cli;
 
+import com.homeofcode.wgkeyman.ConfigurationException;
 import com.homeofcode.wgkeyman.ManagedFiles;
 import com.homeofcode.wgkeyman.WireguardService;
 
@@ -69,6 +70,19 @@ public class AdminCli implements Runnable {
                 .addSubcommand("peer", peer)
                 .addSubcommand("permpeers", permpeers)
                 .addSubcommand("generate", new GenerateCommand(ctx));
+
+        // A configuration the CLI cannot or must not use is the administrator's to fix: say what is
+        // wrong and how to fix it, rather than printing a stack trace.
+        root.setExecutionExceptionHandler((exception, commandLine, parseResult) -> {
+            if (exception instanceof ConfigurationException problem) {
+                System.err.println("Error: " + problem.getMessage());
+                if (problem.getAction() != null) {
+                    System.err.println(problem.getAction());
+                }
+                return 1;
+            }
+            throw exception;
+        });
 
         return root.execute(args);
     }

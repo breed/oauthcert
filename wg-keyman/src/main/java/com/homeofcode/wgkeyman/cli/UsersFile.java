@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.IntFunction;
 
 /**
  * Read/edit access to the {@code users.lst} file used by wg-keyman.
@@ -26,10 +27,22 @@ public class UsersFile {
 
     private final Path path;
     private final boolean ipv6;
+    private final IntFunction<String> hostNumberProblem;
 
+    /** A users file checked only against what any network of that family allows. */
     public UsersFile(String path, boolean ipv6) {
+        this(path, ipv6, hostNumber -> null);
+    }
+
+    /**
+     * @param hostNumberProblem says why a host number cannot be assigned in this deployment (for
+     *        example because it is the VPN server's own address), or returns null if it can; see
+     *        {@link WgKeymanConfig#hostNumberProblem(int)}
+     */
+    public UsersFile(String path, boolean ipv6, IntFunction<String> hostNumberProblem) {
         this.path = Path.of(path);
         this.ipv6 = ipv6;
+        this.hostNumberProblem = hostNumberProblem;
     }
 
     public record Entry(int hostNumber, String cn) {}
@@ -50,9 +63,11 @@ public class UsersFile {
     }
 
     /**
-     * Append a new user. Fails if the CN or the host number is already present.
+     * Append a new user. Fails if the CN or the host number is already present, if the host number
+     * cannot be turned into a client address, or if the CN contains characters that would not
+     * survive being written to a line-based file.
      *
-     * @throws IllegalArgumentException if the CN or host number already exists
+     * @throws IllegalArgumentException if the entry is not acceptable; the file is left untouched
      */
     public void add(int hostNumber, String cn) throws IOException {
         ManagedFiles.<Void, IOException>withLock(path, () -> {
@@ -63,6 +78,19 @@ public class UsersFile {
 
     private void addLocked(int hostNumber, String rawCn) throws IOException {
         String cn = WgKeymanConfig.normalizeCn(rawCn);
+        String cnProblem = WgKeymanConfig.cnProblem(cn);
+        if (cnProblem != null) {
+            throw new IllegalArgumentException(cnProblem);
+        }
+        int max = WgKeymanConfig.maxHostNumber(ipv6);
+        if (hostNumber < 1 || hostNumber > max) {
+            throw new IllegalArgumentException("host number " + formatHostNumber(hostNumber)
+                    + " is out of range (1-" + formatHostNumber(max) + ")");
+        }
+        String deploymentProblem = hostNumberProblem.apply(hostNumber);
+        if (deploymentProblem != null) {
+            throw new IllegalArgumentException(deploymentProblem);
+        }
         String existing = Files.exists(path) ? Files.readString(path) : "";
         if (Files.exists(path)) {
             for (String line : Files.readAllLines(path)) {
