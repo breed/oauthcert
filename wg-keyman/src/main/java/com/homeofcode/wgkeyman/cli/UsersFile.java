@@ -1,6 +1,7 @@
 package com.homeofcode.wgkeyman.cli;
 
 import com.homeofcode.wgkeyman.ManagedFiles;
+import com.homeofcode.wgkeyman.WgKeymanConfig;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -14,7 +15,8 @@ import java.util.List;
  * <p>File format (matching {@code WgKeymanConfig}): each non-blank, non-{@code #} line is a
  * HOST_NUMBER followed by whitespace followed by the user's CN. The host number is decimal for an
  * IPv4 network and hexadecimal for an IPv6 network. Comments and blank lines are preserved across
- * edits, and edits append/remove only the relevant data lines.
+ * edits, and edits append/remove only the relevant data lines. CNs are case-insensitive: they are
+ * compared, listed and added in lower case, as the server matches them.
  *
  * <p>Edits are read-modify-write cycles made under a cross-process lock, and the file is replaced
  * atomically, so the running server (which re-reads the file when it changes, without locking)
@@ -59,7 +61,8 @@ public class UsersFile {
         });
     }
 
-    private void addLocked(int hostNumber, String cn) throws IOException {
+    private void addLocked(int hostNumber, String rawCn) throws IOException {
+        String cn = WgKeymanConfig.normalizeCn(rawCn);
         String existing = Files.exists(path) ? Files.readString(path) : "";
         if (Files.exists(path)) {
             for (String line : Files.readAllLines(path)) {
@@ -78,7 +81,7 @@ public class UsersFile {
                 } catch (NumberFormatException ignore) {
                     // first token isn't a host number; not a collision
                 }
-                if (parts.length == 2 && parts[1].equals(cn)) {
+                if (parts.length == 2 && WgKeymanConfig.normalizeCn(parts[1]).equals(cn)) {
                     throw new IllegalArgumentException("user already exists: " + cn);
                 }
             }
@@ -102,7 +105,8 @@ public class UsersFile {
         return ManagedFiles.<Boolean, IOException>withLock(path, () -> removeLocked(cn));
     }
 
-    private boolean removeLocked(String cn) throws IOException {
+    private boolean removeLocked(String rawCn) throws IOException {
+        String cn = WgKeymanConfig.normalizeCn(rawCn);
         if (!Files.exists(path)) {
             return false;
         }
@@ -148,7 +152,7 @@ public class UsersFile {
         }
         try {
             int hostNumber = Integer.parseInt(parts[0], ipv6 ? 16 : 10);
-            return new Entry(hostNumber, parts[1]);
+            return new Entry(hostNumber, WgKeymanConfig.normalizeCn(parts[1]));
         } catch (NumberFormatException e) {
             return null;
         }

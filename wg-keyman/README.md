@@ -79,6 +79,24 @@ need root. Files the CLI creates next to the peers file are handed to the owner 
 so running as root does not leave the service with files it cannot use. `generate -o <file>` writes
 the config with mode `0600`.
 
+# Who is allowed in
+
+Authorization rests entirely on the email address the identity provider reports, so wg-keyman is
+strict about where that address comes from:
+
+- the login must be OpenID Connect: the client registration has to request the `openid` scope
+  (`spring.security.oauth2.client.registration.<id>.scope=openid,email,profile`). The address then
+  comes from an ID token whose signature, issuer, audience and nonce have been validated, rather than
+  from a plain OAuth2 UserInfo lookup. **wg-keyman refuses to start without it.** Setting `scope`
+  replaces Spring's defaults, so `openid` has to be listed explicitly.
+- the provider must assert `email_verified: true`. A login with the claim missing, false, or in any
+  other form is treated as unauthorized.
+- addresses are compared in lower case, in `users.lst`, in the peers file and at login, so
+  `Alice@Example.com` and `alice@example.com` are the same user. The CLI lists and adds CNs in lower
+  case.
+- every refused request (not in `users.lst`, unverified address, no address) is logged at `WARN`
+  with the address, the provider's subject, the client address and the reason.
+
 # HTTP endpoints
 
 - /wg endpoints do the following

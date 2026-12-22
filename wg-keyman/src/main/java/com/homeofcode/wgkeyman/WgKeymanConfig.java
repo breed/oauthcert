@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 
@@ -80,6 +81,15 @@ public class WgKeymanConfig {
     public void init() {
         validateConfiguration();
         loadUsers();
+    }
+
+    /**
+     * The form in which user identifiers (CNs, i.e. email addresses) are stored and compared
+     * everywhere: trimmed and lower-cased. Providers do not report an address with consistent
+     * capitalisation, and {@code users.lst} is typed by hand.
+     */
+    public static String normalizeCn(String cn) {
+        return cn == null ? null : cn.trim().toLowerCase(Locale.ROOT);
     }
 
     /** Whether the configured VPN network is IPv6 (host numbers in users.lst are hex). */
@@ -182,7 +192,7 @@ public class WgKeymanConfig {
                     try {
                         // For IPv6, parse host number as hex; for IPv4, parse as decimal
                         int hostNumber = Integer.parseInt(parts[0], ipv6 ? 16 : 10);
-                        String cn = parts[1];
+                        String cn = normalizeCn(parts[1]);
                         newUserHostNumbers.put(cn, hostNumber);
                     } catch (NumberFormatException e) {
                         String format = ipv6 ? "hexadecimal" : "decimal";
