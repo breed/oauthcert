@@ -97,6 +97,38 @@ strict about where that address comes from:
 - every refused request (not in `users.lst`, unverified address, no address) is logged at `WARN`
   with the address, the provider's subject, the client address and the reason.
 
+# Behind a reverse proxy
+
+wg-keyman speaks plain HTTP and expects a TLS-terminating reverse proxy on the same host. Unless
+the configuration says otherwise it:
+
+- listens on `127.0.0.1` only (`server.address`), so the HTTP port cannot be reached around the
+  proxy, from the internet or from inside the VPN
+- takes the client address, scheme and host from the proxy's `X-Forwarded-*` headers
+  (`server.forward-headers-strategy=native`). The proxy must set these itself, overwriting whatever
+  the client sent, for example with nginx:
+  ```nginx
+  location / {
+      proxy_pass http://127.0.0.1:8080;
+      proxy_set_header Host              $host;
+      proxy_set_header X-Forwarded-Host  $host;
+      proxy_set_header X-Forwarded-Proto $scheme;
+      proxy_set_header X-Forwarded-For   $remote_addr;
+  }
+  ```
+- marks the session cookie `Secure`, `HttpOnly` and `SameSite=Lax`, and ends idle sessions after 15
+  minutes (`server.servlet.session.*`). Because the cookie is `Secure`, signing in only works over
+  HTTPS; for local development over plain HTTP set `server.servlet.session.cookie.secure=false`.
+- sends `Strict-Transport-Security` on HTTPS responses and a `Content-Security-Policy` that allows
+  only its own stylesheets and scripts (no inline script or style, no framing, forms post back to
+  the same origin only)
+
+These are defaults of the application rather than of the `application.properties` in the jar, so a
+deployment whose own properties file predates them gets them too.
+
+Each signed-in page has a **Sign out** button (`POST /logout`), which ends the session. A login that
+is not allowed in (see above) does not keep a session at all.
+
 # HTTP endpoints
 
 - /wg endpoints do the following

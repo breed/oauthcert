@@ -10,4 +10,10 @@ public class RootController {
     public String index() {
         return "redirect:/wg/";
     }
+
+    /** Where POST /logout lands. Public: by now there is no session to check. */
+    @GetMapping("/signed-out")
+    public String signedOut() {
+        return "wg-signed-out";
+    }
 }
