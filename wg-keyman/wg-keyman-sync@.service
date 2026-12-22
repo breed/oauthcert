@@ -1,0 +1,28 @@
+# /etc/systemd/system/wg-keyman-sync@.service
+#
+# Applies wg-keyman's peers file to the WireGuard interface named by the instance (wg0 for
+# wg-keyman-sync@wg0.service). Started by wg-keyman-sync@.path whenever the peers file changes.
+#
+# This is the only privileged step in the deployment, and it never executes anything taken from
+# the peers file: /usr/local/sbin/wg-keyman-sync refuses a file that holds anything but [Peer]
+# sections. The wg-keyman service itself needs neither sudo nor any capability.
+
+[Unit]
+Description=Apply wg-keyman peers to WireGuard interface %i
+After=wg-quick@%i.service
+# Nothing to apply to while the interface is down; the wg-quick drop-in syncs when it comes up.
+ConditionPathExists=/sys/class/net/%i
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wg-keyman-sync %i /opt/wg-keyman/data/peers.conf
+TimeoutStartSec=30
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=wg-keyman-sync

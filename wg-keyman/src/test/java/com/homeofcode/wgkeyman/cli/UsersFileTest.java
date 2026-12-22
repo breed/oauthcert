@@ -104,6 +104,21 @@ class UsersFileTest {
     }
 
     @Test
+    void editsKeepTheFilesPermissions() throws IOException {
+        // users.lst is deployed root:wgkeyman 0640 so the service can read but not change it.
+        // Replacing it on every edit must not quietly turn it into a file the service cannot read.
+        UsersFile uf = ipv4File("70 office\n");
+        Path p = tempDir.resolve("users.lst");
+        var mode = java.nio.file.attribute.PosixFilePermissions.fromString("rw-r-----");
+        Files.setPosixFilePermissions(p, mode);
+
+        uf.add(71, "ben@example.com");
+        assertEquals(mode, Files.getPosixFilePermissions(p));
+        assertTrue(uf.remove("office"));
+        assertEquals(mode, Files.getPosixFilePermissions(p));
+    }
+
+    @Test
     void removePreservesCrlfLineEndings() throws IOException {
         Path p = tempDir.resolve("users.lst");
         Files.writeString(p, "70 office\r\n71 ben@example.com\r\n");

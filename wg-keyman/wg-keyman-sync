@@ -1,0 +1,147 @@
+#!/bin/bash
+#
+# wg-keyman-sync: apply wg-keyman's peers file to a live WireGuard interface.
+#
+# Install as /usr/local/sbin/wg-keyman-sync, owned by root, mode 0755. It runs as root: from
+# wg-keyman-sync@<interface>.service whenever the peers file changes (wg-keyman-sync@.path), and
+# from the wg-quick@<interface> drop-in when the interface is started or reloaded.
+#
+# The peers file is written by the unprivileged wg-keyman service, so nothing in it is trusted.
+# It is read once into a private copy, and that copy must consist of nothing but [Peer] sections
+# holding peer settings. In particular it cannot contain an [Interface] section (which could
+# replace the server's private key or listen port) or anything wg-quick would execute. What reaches
+# WireGuard is rebuilt from the values that passed the check, appended to the interface's own,
+# root-owned configuration, and applied with 'wg syncconf', which neither restarts the interface
+# nor disturbs established sessions.
+#
+# usage: wg-keyman-sync [--check] [INTERFACE [PEERS_FILE]]
+#
+#   --check      validate PEERS_FILE and exit without touching WireGuard (needs no privileges)
+#   INTERFACE    WireGuard interface, default wg0
+#   PEERS_FILE   default /opt/wg-keyman/data/peers.conf; a missing file means "no managed peers"
+
+set -euo pipefail
+umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+max_bytes=1048576
+
+die() {
+    echo "wg-keyman-sync: $*" >&2
+    exit 1
+}
+
+check_only=0
+if [[ "${1:-}" == "--check" ]]; then
+    check_only=1
+    shift
+fi
+[[ $# -le 2 ]] || die "usage: wg-keyman-sync [--check] [INTERFACE [PEERS_FILE]]"
+iface="${1:-wg0}"
+peers="${2:-/opt/wg-keyman/data/peers.conf}"
+
+[[ "$iface" =~ ^[a-zA-Z0-9_=+.-]{1,15}$ ]] || die "invalid interface name"
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+snapshot="$work/peers.snapshot"
+clean="$work/peers.clean"
+
+# Take one private copy; everything below looks only at the copy, so what is checked is what is
+# applied no matter what happens to the original meanwhile.
+if [[ -e "$peers" || -L "$peers" ]]; then
+    [[ -f "$peers" && ! -L "$peers" ]] || die "$peers is not a regular file"
+    head -c $((max_bytes + 1)) -- "$peers" > "$snapshot"
+    (( $(stat -c %s -- "$snapshot") <= max_bytes )) || die "$peers is larger than $max_bytes bytes"
+else
+    : > "$snapshot"
+fi
+
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+# A 32-byte key in canonical base64: 43 characters, the last of which has its two spare bits clear.
+key_re='^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$'
+ips_re='^[0-9A-Fa-f:./]+(,[0-9A-Fa-f:./]+)*$'
+endpoint_re='^[A-Za-z0-9._:-]+$|^\[[0-9A-Fa-f:.]+\]:[0-9]{1,5}$'
+keepalive_re='^([0-9]{1,5}|off)$'
+
+line_no=0
+peer_count=0
+in_peer=0
+seen=""
+
+finish_peer() {
+    (( in_peer )) || return 0
+    [[ "$seen" == *" publickey "* ]] || die "line $line_no: [Peer] section without a PublicKey"
+    [[ "$seen" == *" allowedips "* ]] || die "line $line_no: [Peer] section without AllowedIPs"
+    echo >> "$clean"
+}
+
+: > "$clean"
+while IFS= read -r raw || [[ -n "$raw" ]]; do
+    line_no=$((line_no + 1))
+    line="${raw%%#*}"
+    line="$(trim "$line")"
+    [[ -n "$line" ]] || continue
+    # Offending content is never echoed: only the line number is reported.
+    [[ "$line" != *[[:cntrl:]]* ]] || die "line $line_no: control character"
+
+    if [[ "${line,,}" == "[peer]" ]]; then
+        finish_peer
+        in_peer=1
+        seen=" "
+        peer_count=$((peer_count + 1))
+        echo "[Peer]" >> "$clean"
+        continue
+    fi
+
+    if (( ! in_peer )) || [[ "$line" == \[* ]]; then
+        die "line $line_no: only [Peer] sections are allowed in the peers file"
+    fi
+    [[ "$line" == *=* ]] || die "line $line_no: expected 'Name = value'"
+    name="$(trim "${line%%=*}")"
+    value="$(trim "${line#*=}")"
+    lower="${name,,}"
+    [[ "$seen" != *" $lower "* ]] || die "line $line_no: $lower given twice in one [Peer] section"
+
+    case "$lower" in
+        publickey)
+            [[ "$value" =~ $key_re ]] || die "line $line_no: PublicKey is not a canonical base64 key"
+            echo "PublicKey = $value" >> "$clean" ;;
+        presharedkey)
+            [[ "$value" =~ $key_re ]] || die "line $line_no: PresharedKey is not a canonical base64 key"
+            echo "PresharedKey = $value" >> "$clean" ;;
+        allowedips)
+            value="${value//[[:space:]]/}"
+            [[ "$value" =~ $ips_re ]] || die "line $line_no: AllowedIPs is not a list of addresses"
+            echo "AllowedIPs = $value" >> "$clean" ;;
+        endpoint)
+            [[ "$value" =~ $endpoint_re ]] || die "line $line_no: Endpoint is not host:port"
+            echo "Endpoint = $value" >> "$clean" ;;
+        persistentkeepalive)
+            [[ "$value" =~ $keepalive_re ]] || die "line $line_no: PersistentKeepalive is not a number of seconds"
+            echo "PersistentKeepalive = $value" >> "$clean" ;;
+        *)
+            die "line $line_no: setting not allowed in the peers file" ;;
+    esac
+    seen+="$lower "
+done < "$snapshot"
+finish_peer
+
+if (( check_only )); then
+    echo "wg-keyman-sync: $peers is valid ($peer_count peers)"
+    exit 0
+fi
+
+# The interface's own configuration comes from root's /etc/wireguard/<interface>.conf alone.
+full="$work/full.conf"
+wg-quick strip "$iface" > "$full"
+echo >> "$full"
+cat "$clean" >> "$full"
+wg syncconf "$iface" "$full"
+echo "wg-keyman-sync: applied $peer_count managed peers to $iface"

@@ -1,8 +1,8 @@
 package com.homeofcode.wgkeyman.cli;
 
+import com.homeofcode.wgkeyman.ManagedFiles;
 import com.homeofcode.wgkeyman.WireguardService;
 
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -376,7 +376,8 @@ public class AdminCli implements Runnable {
 
             String config = service.generateWireguardConfig(cn, publicKey);
             if (output != null) {
-                Files.writeString(output, config);
+                // The user pastes their private key into this file, so nobody else gets to read it.
+                ManagedFiles.writeOwnerOnly(output, config);
                 System.out.println("Wrote config for " + cn + " to " + output);
             } else {
                 System.out.print(config);

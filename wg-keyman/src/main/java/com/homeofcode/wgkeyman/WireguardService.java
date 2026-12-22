@@ -9,7 +9,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -60,6 +59,13 @@ public class WireguardService {
         this.config = config;
         loadPeers();
         if (syncOnStartup) {
+            String syncCommand = config.getSyncCommand();
+            if (syncCommand == null || syncCommand.trim().isEmpty()) {
+                System.err.println("Warning: wgmgr.sync-command is not set; falling back to 'sudo -n systemctl reload"
+                        + " wg-quick@" + config.getWgInterface() + "'. That needs a setuid sudo, which cannot work"
+                        + " under NoNewPrivileges=true. Prefer wgmgr.sync-command=none with the"
+                        + " wg-keyman-sync@.path unit (see README).");
+            }
             syncWireguardConfig();
         }
     }
@@ -296,8 +302,31 @@ public class WireguardService {
             for (ManagedEntry entry : parsed.managed) {
                 peers.put(entry.cn(), entry.publicKey());
             }
+            warnIfInterfaceSection(path);
         } catch (IOException e) {
             System.err.println("Warning: Could not load peers from " + path + ": " + e.getMessage());
+        }
+    }
+
+    private boolean warnedAboutInterfaceSection;
+
+    /**
+     * A peers file with an {@code [Interface]} section is a wg-quick config: this process can then
+     * read the server's private key and rewrite the PostUp/PreDown commands wg-quick runs as root.
+     * It keeps working (the section is preserved untouched), but the layout is worth shouting about.
+     */
+    private void warnIfInterfaceSection(Path path) {
+        if (warnedAboutInterfaceSection || manualPeerSections.isEmpty()) {
+            return;
+        }
+        boolean hasInterface = manualPeerSections.get(0).lines()
+                .anyMatch(line -> line.trim().toLowerCase(java.util.Locale.ROOT).startsWith("[interface]"));
+        if (hasInterface) {
+            warnedAboutInterfaceSection = true;
+            System.err.println("Warning: " + path + " contains an [Interface] section, so wg-keyman can read the"
+                    + " server's private key and edit commands that wg-quick runs as root. Keep the interface"
+                    + " config in a root-only file and point wgmgr.peers-file at a file holding only [Peer]"
+                    + " sections (see README, 'Running as a systemd service').");
         }
     }
 
@@ -424,7 +453,7 @@ public class WireguardService {
         // Keep a record of whatever this save takes out of the live file, before overwriting it.
         archiveSuperseded(path, written);
 
-        ManagedFiles.writeAtomically(path, sb.toString());
+        ManagedFiles.writeAtomically(path, sb.toString(), ManagedFiles.OWNER_ONLY);
         peers.keySet().retainAll(written.keySet());
         loadedStamp = FileStamp.of(path);
         System.out.println("Saved peers config to " + path);
@@ -492,11 +521,7 @@ public class WireguardService {
             if (Files.exists(archive) && Files.size(archive) + bytes.length > archiveMaxBytes) {
                 Files.move(archive, Path.of(archive + ".1"), StandardCopyOption.REPLACE_EXISTING);
             }
-            boolean isNew = !Files.exists(archive);
-            Files.write(archive, bytes, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-            if (isNew) {
-                ManagedFiles.adoptDirectoryOwner(archive);
-            }
+            ManagedFiles.appendOwnerOnly(archive, bytes);
             System.out.println("Archived " + superseded.size() + " superseded peer entr"
                     + (superseded.size() == 1 ? "y" : "ies") + " to " + archive);
         } catch (IOException e) {
@@ -512,6 +537,11 @@ public class WireguardService {
     private String syncWireguardConfig() {
         String syncCommand = config.getSyncCommand();
         String wgInterface = config.getWgInterface();
+
+        if (isSyncDisabled(syncCommand)) {
+            // Something else applies the peers file: a root-owned systemd path unit watching it.
+            return null;
+        }
 
         // If no custom sync command, use systemd to reload WireGuard
         String[] command;
@@ -577,6 +607,13 @@ public class WireguardService {
                 }
             }
         }
+    }
+
+    /** The value of {@code wgmgr.sync-command} that means "run nothing". */
+    static final String SYNC_NONE = "none";
+
+    private static boolean isSyncDisabled(String syncCommand) {
+        return syncCommand != null && syncCommand.trim().equalsIgnoreCase(SYNC_NONE);
     }
 
     /** Most of a sync command's output that is worth keeping. */
