@@ -32,7 +32,7 @@ error, and `2` on a usage error.
 # Users (entries in users.lst)
 java -jar wg-keyman.jar user list
 java -jar wg-keyman.jar user add <HOST_NUMBER> <CN>     # HOST_NUMBER is decimal (IPv4) or hex (IPv6)
-java -jar wg-keyman.jar user remove <CN>
+java -jar wg-keyman.jar user remove <CN>                # also removes the user's peer and syncs WireGuard
 
 # OAuth-registered peers (managed entries in the peers file)
 java -jar wg-keyman.jar peer list
@@ -47,6 +47,25 @@ java -jar wg-keyman.jar permpeers remove <PUBLIC_KEY>
 # Print a user's client config using their registered key (stdout, or -o <file>)
 java -jar wg-keyman.jar generate <CN>
 ```
+
+The CLI can be used while the server is running. The peers file and the users file are the single
+source of truth for both:
+
+- every change either process makes is a read-modify-write under a lock file (`<file>.lock`) and
+  replaces the file atomically, so concurrent changes are not lost and nobody reads a half-written
+  file
+- the server re-reads the peers file and the users file whenever they change, and never writes the
+  peers file from a stale copy. A peer removed with `peer remove` or `permpeers remove` stays
+  removed, and a peer added with `permpeers add` is not wiped by the next web submission. Edits made
+  by hand are picked up the same way; run `peer sync` afterwards to apply them to WireGuard.
+- removing a user revokes them: `user remove` takes them out of `users.lst` and removes their peer
+  in one go, and an emptied `users.lst` means nobody is authorized (it is not ignored). A managed
+  peer whose user is no longer in `users.lst` is dropped, and archived, the next time the peers file
+  is written.
+
+The directory holding the peers file must allow the service user and whoever runs the CLI to create
+files in it (the lock file and the temporary file for the atomic replace). If it does not, a warning
+is logged and the file is written in place without cross-process locking.
 
 When run on the deployed server, invoke the CLI as the service user so it reads the deployment
 config and can write the managed files:
@@ -98,7 +117,8 @@ sudo -u wgkeyman SPRING_CONFIG_LOCATION=/opt/wg-keyman/application.properties \
 - wgmgr.network: the VPN network address
 - wgmgr.server-endpoint: the host:port of the internet address of the wireguard server
 - wgmgr.server-public-key: the WireGuard server's public key
-- wgmgr.users-file: path to users list file (reloaded automatically when changed)
+- wgmgr.users-file: path to users list file (reloaded automatically when changed; an empty file
+  means nobody is authorized)
 - wgmgr.peers-file: path to WireGuard peers config file (default: peers.conf)
 - wgmgr.interface: WireGuard interface name (default: wg0)
 - wgmgr.sync-command: custom sync command (default: `sudo systemctl reload wg-quick@<interface>`)

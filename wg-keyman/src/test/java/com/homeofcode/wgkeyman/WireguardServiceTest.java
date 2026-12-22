@@ -2,6 +2,7 @@ package com.homeofcode.wgkeyman;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -12,16 +13,20 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class WireguardServiceTest {
 
+    @TempDir
+    Path tempDir;
+
     private WireguardService service;
 
     @BeforeEach
-    void setUp() throws Exception {
-        // The test config uses a shared temp peers file; start each test from a clean slate.
-        String tmp = System.getProperty("java.io.tmpdir");
-        Files.deleteIfExists(Path.of(tmp, "wg-keyman-test-peers.conf"));
-        Files.deleteIfExists(Path.of(tmp, "wg-keyman-test-peers.conf.old"));
-        service = new WireguardService(
-                new TestWgKeymanConfig(Map.of("test@example.com", 5, "admin@example.com", 10)));
+    void setUp() {
+        service = new WireguardService(config());
+    }
+
+    /** A config whose peers file (and its lock and archive) live in this test's own directory. */
+    private TestWgKeymanConfig config() {
+        return new TestWgKeymanConfig(Map.of("test@example.com", 5, "admin@example.com", 10))
+                .withPeersFile(peersPath());
     }
 
     /** Build a distinct, valid 44-char WireGuard public key for the given seed. */
@@ -103,8 +108,6 @@ class WireguardServiceTest {
 
     @Test
     void testGetPeerPublicKey() {
-        // Note: the test config shares a peers file across tests, so don't assume an empty start;
-        // assert the deterministic post-submit state and that an unknown user has no key.
         String validPublicKey = "xTIBA5rboUvnH4htodjb60Y7YAf21J7YQMlNGC8HQ14=";
         service.processPublicKey("test@example.com", validPublicKey);
         assertEquals(validPublicKey, service.getPeerPublicKey("test@example.com"));
@@ -125,9 +128,9 @@ class WireguardServiceTest {
         service.addManualPeer(key, "10.9.9.9/32");
         assertTrue(service.listManualPeers().stream().anyMatch(p -> p.publicKey().equals(key)));
 
-        assertTrue(service.removeManualPeer(key));
+        assertTrue(service.removeManualPeer(key).changed());
         assertFalse(service.listManualPeers().stream().anyMatch(p -> p.publicKey().equals(key)));
-        assertFalse(service.removeManualPeer(key)); // already gone
+        assertFalse(service.removeManualPeer(key).changed()); // already gone
     }
 
     @Test
@@ -298,8 +301,8 @@ class WireguardServiceTest {
     private static final String NON_CANONICAL_KEY = "xTIBA5rboUvnH4htodjb60Y7YAf21J7YQMlNGC8HQ15=";
     private static final String ALL_ZERO_KEY = Base64.getEncoder().encodeToString(new byte[32]);
 
-    private static Path peersPath() {
-        return Path.of(System.getProperty("java.io.tmpdir"), "wg-keyman-test-peers.conf");
+    private Path peersPath() {
+        return tempDir.resolve("peers.conf");
     }
 
     @Test
@@ -353,8 +356,7 @@ class WireguardServiceTest {
     void testIsPublicKeyInUse_ComparesKeysNotTheirSpelling() throws Exception {
         // A hand-maintained permanent peer spelled non-canonically is still the same key.
         Files.writeString(peersPath(), "[Peer]\nPublicKey = " + NON_CANONICAL_KEY + "\nAllowedIPs = 10.0.0.77/32\n");
-        WireguardService reloaded = new WireguardService(
-                new TestWgKeymanConfig(Map.of("test@example.com", 5, "admin@example.com", 10)));
+        WireguardService reloaded = new WireguardService(config());
 
         assertTrue(reloaded.isPublicKeyInUse(CANONICAL_KEY, null));
         WireguardService.WireguardResult result = reloaded.processPublicKey("test@example.com", CANONICAL_KEY);
@@ -365,10 +367,9 @@ class WireguardServiceTest {
     @Test
     void testRemoveManualPeer_MatchesKeysNotTheirSpelling() throws Exception {
         Files.writeString(peersPath(), "[Peer]\nPublicKey = " + NON_CANONICAL_KEY + "\nAllowedIPs = 10.0.0.77/32\n");
-        WireguardService reloaded = new WireguardService(
-                new TestWgKeymanConfig(Map.of("test@example.com", 5, "admin@example.com", 10)));
+        WireguardService reloaded = new WireguardService(config());
 
-        assertTrue(reloaded.removeManualPeer(CANONICAL_KEY));
+        assertTrue(reloaded.removeManualPeer(CANONICAL_KEY).changed());
         assertTrue(reloaded.listManualPeers().isEmpty());
     }
 
