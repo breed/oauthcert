@@ -156,4 +156,22 @@ class WebHardeningTest {
                 .andExpect(view().name("wg-upload"));
         assertFalse(session.isInvalid());
     }
+
+    @Test
+    void resultPageDoesNotRepeatWhateverTheWarningSays() throws Exception {
+        // Even if a detailed message reaches the page model, the page shows fixed text only.
+        when(wireguardService.isAuthorizedUser("test@example.com")).thenReturn(true);
+        when(wireguardService.processPublicKey("test@example.com", KEY)).thenReturn(
+                WireguardService.WireguardResult.successWithWarning("test@example.com", KEY, "[Interface]\n",
+                        "WireGuard sync command failed (exit code 1): sudo: a password is required /opt/wg-keyman/data/peers.conf"));
+
+        String page = mockMvc.perform(post("/wg/submit").with(oauth2Login().oauth2User(user("test@example.com")))
+                        .with(csrf()).param("publicKey", KEY))
+                .andExpect(view().name("wg-result")).andReturn().getResponse().getContentAsString();
+
+        assertTrue(page.contains("Server configuration may not have been applied"), "no warning shown at all");
+        assertFalse(page.contains("sudo"), "command output on the page");
+        assertFalse(page.contains("/opt/wg-keyman"), "file path on the page");
+        assertFalse(page.contains("exit code"), "process detail on the page");
+    }
 }

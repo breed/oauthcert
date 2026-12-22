@@ -89,7 +89,14 @@ public class WgController {
         model.addAttribute("commonName", result.commonName());
         model.addAttribute("wireguardPublicKey", result.wireguardPublicKey());
         model.addAttribute("wireguardConfig", result.wireguardConfig());
-        model.addAttribute("warning", result.warningMessage());
+        // Only whether there was a problem reaches the page, which shows fixed text for it. What the
+        // problem was (command output, paths) is in the log, next to this line naming the user.
+        boolean notApplied = result.warningMessage() != null;
+        if (notApplied) {
+            log.warn("Key for {} was saved, but the WireGuard reload failed; see the preceding log lines",
+                    forLog(email));
+        }
+        model.addAttribute("warning", notApplied);
         return "wg-result";
     }
 

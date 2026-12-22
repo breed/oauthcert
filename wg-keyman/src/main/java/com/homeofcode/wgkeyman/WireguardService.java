@@ -288,9 +288,8 @@ public class WireguardService {
                 writePeersFile();
             } catch (IOException e) {
                 reloadPeers(); // the change never reached the file, so forget it
-                String warning = "Could not save peers config: " + e.getMessage();
-                System.err.println("Warning: " + warning);
-                return new Change(false, warning);
+                System.err.println("Warning: Could not save peers config: " + e);
+                return new Change(false, SAVE_FAILED_WARNING);
             }
             return new Change(true, syncWireguardConfig());
         });
@@ -593,6 +592,24 @@ public class WireguardService {
      * Uses 'sudo systemctl reload wg-quick@<interface>' by default.
      * @return warning message if there was a problem, null if successful
      */
+    /**
+     * What callers are told when WireGuard could not be reloaded. Deliberately says nothing about
+     * why: this text ends up in front of whoever made the request, and the reason (the command, its
+     * output, exit codes, paths) is something only the administrator should see. The reason is
+     * written to the log (standard error) at the point of failure.
+     */
+    static final String SYNC_FAILED_WARNING =
+            "The change was saved, but WireGuard could not be reloaded. The reason has been logged.";
+
+    /** As {@link #SYNC_FAILED_WARNING}, for a peers file that could not be written. */
+    static final String SAVE_FAILED_WARNING =
+            "The change could not be saved. The reason has been logged.";
+
+    /**
+     * Apply the peers file to the running interface.
+     *
+     * @return null on success, otherwise {@link #SYNC_FAILED_WARNING}; the details are logged
+     */
     private String syncWireguardConfig() {
         String syncCommand = config.getSyncCommand();
         String wgInterface = config.getWgInterface();
@@ -630,9 +647,8 @@ public class WireguardService {
                 process.destroyForcibly();
                 process.waitFor(5, TimeUnit.SECONDS);
                 logSyncOutput(output);
-                String warning = "WireGuard sync command timed out after " + timeoutSeconds + " seconds";
-                System.err.println("Warning: " + warning);
-                return warning;
+                System.err.println("Warning: WireGuard sync command timed out after " + timeoutSeconds + " seconds");
+                return SYNC_FAILED_WARNING;
             }
 
             String commandOutput = logSyncOutput(output);
@@ -641,22 +657,20 @@ public class WireguardService {
                 System.out.println("WireGuard config synced successfully");
                 return null;
             } else {
-                String warning = "WireGuard sync command failed (exit code " + exitCode + ")";
+                String detail = "WireGuard sync command failed (exit code " + exitCode + ")";
                 if (!commandOutput.isEmpty()) {
-                    warning += ": " + commandOutput;
+                    detail += ": " + commandOutput;
                 }
-                System.err.println("Warning: " + warning);
-                return warning;
+                System.err.println("Warning: " + detail);
+                return SYNC_FAILED_WARNING;
             }
         } catch (IOException e) {
-            String warning = "Could not run WireGuard sync command: " + e.getMessage();
-            System.err.println("Warning: " + warning);
-            return warning;
+            System.err.println("Warning: Could not run WireGuard sync command: " + e.getMessage());
+            return SYNC_FAILED_WARNING;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            String warning = "WireGuard sync command was interrupted";
-            System.err.println("Warning: " + warning);
-            return warning;
+            System.err.println("Warning: WireGuard sync command was interrupted");
+            return SYNC_FAILED_WARNING;
         } finally {
             if (output != null) {
                 try {
@@ -846,7 +860,7 @@ public class WireguardService {
                     // Nothing was registered. Forget the key again, or re-submitting it would be
                     // taken for the no-op above and never reach the file.
                     reloadPeers();
-                    System.err.println("Warning: Could not save peers config: " + e.getMessage());
+                    System.err.println("Warning: Could not save peers config: " + e);
                     return WireguardResult.error(
                             "Your key could not be saved. Please try again later or contact an administrator.");
                 }

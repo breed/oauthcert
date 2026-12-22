@@ -206,8 +206,7 @@ class WireguardServiceArchiveTest {
         WireguardService.WireguardResult result = assertTimeoutPreemptively(Duration.ofSeconds(8),
                 () -> service.processPublicKey("test@example.com", key(1)));
         assertTrue(result.valid(), "the key is registered even though the reload did not finish");
-        assertNotNull(result.warningMessage());
-        assertTrue(result.warningMessage().contains("timed out"), result.warningMessage());
+        assertEquals(WireguardService.SYNC_FAILED_WARNING, result.warningMessage());
 
         // The lock was released: other callers are not stuck behind the hung command.
         assertEquals(key(1), assertTimeoutPreemptively(Duration.ofSeconds(2),
