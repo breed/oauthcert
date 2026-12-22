@@ -1,5 +1,7 @@
 package com.homeofcode.wgkeyman.cli;
 
+import com.homeofcode.wgkeyman.ManagedFiles;
+
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -13,6 +15,10 @@ import java.util.List;
  * HOST_NUMBER followed by whitespace followed by the user's CN. The host number is decimal for an
  * IPv4 network and hexadecimal for an IPv6 network. Comments and blank lines are preserved across
  * edits, and edits append/remove only the relevant data lines.
+ *
+ * <p>Edits are read-modify-write cycles made under a cross-process lock, and the file is replaced
+ * atomically, so the running server (which re-reads the file when it changes, without locking)
+ * never sees a half-written list.
  */
 public class UsersFile {
 
@@ -47,6 +53,13 @@ public class UsersFile {
      * @throws IllegalArgumentException if the CN or host number already exists
      */
     public void add(int hostNumber, String cn) throws IOException {
+        ManagedFiles.<Void, IOException>withLock(path, () -> {
+            addLocked(hostNumber, cn);
+            return null;
+        });
+    }
+
+    private void addLocked(int hostNumber, String cn) throws IOException {
         String existing = Files.exists(path) ? Files.readString(path) : "";
         if (Files.exists(path)) {
             for (String line : Files.readAllLines(path)) {
@@ -77,7 +90,7 @@ public class UsersFile {
             sb.append(nl);
         }
         sb.append(formatHostNumber(hostNumber)).append(" ").append(cn).append(nl);
-        Files.writeString(path, sb.toString());
+        ManagedFiles.writeAtomically(path, sb.toString());
     }
 
     /**
@@ -86,6 +99,10 @@ public class UsersFile {
      * @return true if a matching entry was removed
      */
     public boolean remove(String cn) throws IOException {
+        return ManagedFiles.<Boolean, IOException>withLock(path, () -> removeLocked(cn));
+    }
+
+    private boolean removeLocked(String cn) throws IOException {
         if (!Files.exists(path)) {
             return false;
         }
@@ -101,7 +118,7 @@ public class UsersFile {
             kept.add(line);
         }
         if (removed) {
-            Files.writeString(path, kept.isEmpty() ? "" : String.join(nl, kept) + nl);
+            ManagedFiles.writeAtomically(path, kept.isEmpty() ? "" : String.join(nl, kept) + nl);
         }
         return removed;
     }

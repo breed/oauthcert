@@ -168,13 +168,11 @@ class WireguardServiceArchiveTest {
     @Test
     void removedPeersAreArchived() throws Exception {
         assertTrue(service.processPublicKey("test@example.com", key(1)).valid());
-        service.addManualPeer(key(2), "10.0.0.60/32");
-        assertNull(service.save());
+        assertNull(service.addManualPeer(key(2), "10.0.0.60/32"));
         assertEquals("", archived());
 
-        assertTrue(service.removePeer("test@example.com"));
-        assertTrue(service.removeManualPeer(key(2)));
-        assertNull(service.save());
+        assertEquals(new WireguardService.Change(true, null), service.removePeer("test@example.com"));
+        assertEquals(new WireguardService.Change(true, null), service.removeManualPeer(key(2)));
 
         assertTrue(archived().contains(key(1)), "a removed managed peer is archived");
         assertTrue(archived().contains(key(2)), "a removed permanent peer is archived");

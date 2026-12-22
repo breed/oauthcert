@@ -20,7 +20,7 @@ import picocli.CommandLine.Parameters;
  * <pre>
  *   wg-keyman user list
  *   wg-keyman user add &lt;host-number&gt; &lt;cn&gt;
- *   wg-keyman user remove &lt;cn&gt;
+ *   wg-keyman user remove &lt;cn&gt;      (also removes the user's peer)
  *   wg-keyman peer list
  *   wg-keyman peer remove &lt;cn&gt;
  *   wg-keyman peer sync
@@ -147,7 +147,8 @@ public class AdminCli implements Runnable {
         }
     }
 
-    @Command(name = "remove", description = "Remove a user (by CN) from users.lst.")
+    @Command(name = "remove",
+            description = "Remove a user (by CN) from users.lst, remove their WireGuard peer, and sync WireGuard.")
     static class UserRemoveCommand implements Callable<Integer> {
         private final CliContext ctx;
 
@@ -161,13 +162,25 @@ public class AdminCli implements Runnable {
         @Override
         public Integer call() throws Exception {
             boolean removed = ctx.usersFile().remove(cn);
-            if (!removed) {
+            // Removing the user from the list only stops them registering new keys. Their existing
+            // peer has to go too, or they stay connected until someone remembers 'peer remove'.
+            WireguardService.Change peer = ctx.service().removePeer(cn);
+            if (!removed && !peer.changed() && peer.warning() == null) {
                 System.err.println("No such user: " + cn);
                 return 1;
             }
-            System.out.println("Removed user " + cn + ".");
-            System.out.println("Note: any existing WireGuard peer for this user remains until you run 'peer remove "
-                    + cn + "'.");
+            if (removed) {
+                System.out.println("Removed user " + cn + ".");
+            } else {
+                System.out.println("No user " + cn + " in users.lst.");
+            }
+            if (peer.changed()) {
+                System.out.println("Removed the WireGuard peer for " + cn + " and synced WireGuard.");
+            }
+            if (peer.warning() != null) {
+                System.err.println("Warning: " + peer.warning());
+                return 1;
+            }
             return 0;
         }
     }
@@ -209,15 +222,15 @@ public class AdminCli implements Runnable {
 
         @Override
         public Integer call() {
-            WireguardService service = ctx.service();
-            if (!service.removePeer(cn)) {
-                System.err.println("No such managed peer: " + cn);
+            WireguardService.Change change = ctx.service().removePeer(cn);
+            if (!change.changed()) {
+                System.err.println(change.warning() != null ? "Warning: " + change.warning()
+                        : "No such managed peer: " + cn);
                 return 1;
             }
-            String warning = service.save();
             System.out.println("Removed peer " + cn + ".");
-            if (warning != null) {
-                System.err.println("Warning: " + warning);
+            if (change.warning() != null) {
+                System.err.println("Warning: " + change.warning());
                 return 1;
             }
             return 0;
@@ -286,19 +299,18 @@ public class AdminCli implements Runnable {
 
         @Override
         public Integer call() {
-            WireguardService service = ctx.service();
+            String warning;
             try {
-                service.addManualPeer(publicKey, allowedIps);
+                warning = ctx.service().addManualPeer(publicKey, allowedIps);
             } catch (IllegalArgumentException e) {
                 System.err.println(e.getMessage());
                 return 1;
             }
-            String warning = service.save();
-            System.out.println("Added permanent peer " + publicKey.trim() + ".");
             if (warning != null) {
                 System.err.println("Warning: " + warning);
                 return 1;
             }
+            System.out.println("Added permanent peer " + publicKey.trim() + ".");
             return 0;
         }
     }
@@ -316,15 +328,15 @@ public class AdminCli implements Runnable {
 
         @Override
         public Integer call() {
-            WireguardService service = ctx.service();
-            if (!service.removeManualPeer(publicKey)) {
-                System.err.println("No such permanent peer: " + publicKey);
+            WireguardService.Change change = ctx.service().removeManualPeer(publicKey);
+            if (!change.changed()) {
+                System.err.println(change.warning() != null ? "Warning: " + change.warning()
+                        : "No such permanent peer: " + publicKey);
                 return 1;
             }
-            String warning = service.save();
             System.out.println("Removed permanent peer " + publicKey.trim() + ".");
-            if (warning != null) {
-                System.err.println("Warning: " + warning);
+            if (change.warning() != null) {
+                System.err.println("Warning: " + change.warning());
                 return 1;
             }
             return 0;

@@ -7,7 +7,6 @@ import jakarta.annotation.PostConstruct;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.FileTime;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
@@ -43,7 +42,8 @@ public class WgKeymanConfig {
     private int syncTimeoutSeconds = 10;
 
     private volatile Map<String, Integer> userHostNumbers = new HashMap<>();
-    private volatile FileTime usersFileLastModified;
+    // What the users file looked like when it was last read; null until the first load.
+    private volatile FileStamp usersFileStamp;
 
     // Protected constructor for test subclasses
     protected WgKeymanConfig() {}
@@ -159,12 +159,19 @@ public class WgKeymanConfig {
         return ip.contains(":");
     }
 
+    /**
+     * (Re)load the users file. Whatever the file says wins, including "nobody": a users file that
+     * has been emptied revokes everyone, rather than leaving the previous list authorized in memory.
+     */
     private synchronized void loadUsers() {
+        boolean firstLoad = usersFileStamp == null;
         boolean ipv6 = isIPv6(network.split("/")[0]);
         Map<String, Integer> newUserHostNumbers = new HashMap<>();
+        var path = Path.of(usersFilePath);
+        // Taken before reading, and kept even if reading fails, so that a problem is reported once
+        // rather than on every request, and a change made while reading triggers another reload.
+        usersFileStamp = FileStamp.of(path);
         try {
-            var path = Path.of(usersFilePath);
-            usersFileLastModified = Files.getLastModifiedTime(path);
             for (String line : Files.readAllLines(path)) {
                 line = line.trim();
                 if (line.isEmpty() || line.startsWith("#")) {
@@ -186,21 +193,18 @@ public class WgKeymanConfig {
                 }
             }
         } catch (IOException e) {
-            if (userHostNumbers.isEmpty()) {
+            if (firstLoad) {
                 exitWithError("Could not read users file: " + e.getMessage());
             } else {
-                System.err.println("Warning: Could not reload users file: " + e.getMessage());
+                // The file is replaced atomically by the CLI, so this is not a half-written file;
+                // it is missing or unreadable. Keep the last list that could be read.
+                System.err.println("Warning: Could not reload users file, keeping the previous users: " + e.getMessage());
                 return;
             }
         }
 
         if (newUserHostNumbers.isEmpty()) {
-            if (userHostNumbers.isEmpty()) {
-                exitWithError("No users defined in users file: " + usersFilePath);
-            } else {
-                System.err.println("Warning: Users file is now empty, keeping existing users");
-                return;
-            }
+            System.err.println("Warning: No users defined in users file " + usersFilePath + "; nobody is authorized.");
         }
 
         userHostNumbers = newUserHostNumbers;
@@ -214,15 +218,9 @@ public class WgKeymanConfig {
         if (usersFilePath == null || usersFilePath.isEmpty()) {
             return;
         }
-        try {
-            Path path = Path.of(usersFilePath);
-            FileTime currentModified = Files.getLastModifiedTime(path);
-            if (usersFileLastModified == null || currentModified.compareTo(usersFileLastModified) > 0) {
-                System.out.println("Users file changed, reloading...");
-                loadUsers();
-            }
-        } catch (IOException e) {
-            System.err.println("Warning: Could not check users file modification time: " + e.getMessage());
+        if (!FileStamp.of(Path.of(usersFilePath)).equals(usersFileStamp)) {
+            System.out.println("Users file changed, reloading...");
+            loadUsers();
         }
     }
 
