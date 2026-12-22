@@ -34,6 +34,6 @@ public class CliContext {
     }
 
     public UsersFile usersFile() {
-        return new UsersFile(config().getUsersFile(), config().isNetworkIPv6());
+        return new UsersFile(config().getUsersFile(), config().isNetworkIPv6(), config()::hostNumberProblem);
     }
 }
